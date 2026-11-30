@@ -3958,6 +3958,7 @@ CM6.commands.table = function(ed) {
 
 let boardViewActive = false;
 let boardViewLoaded = false;
+let _boardCurrentBoard = null; // cached board data for lane toggle re-renders
 
 function relativeDate(dateStr) {
   if (!dateStr) return '';
@@ -4012,6 +4013,7 @@ async function loadBoardView() {
 function renderBoard(board, container) {
   if (!container) return;
   container.innerHTML = '';
+  _boardCurrentBoard = board;
 
   if (board.totalCards === 0) {
     const empty = document.createElement('div');
@@ -4021,6 +4023,14 @@ function renderBoard(board, container) {
     return;
   }
 
+  // Read persisted open-lane state. First visit = all collapsed.
+  let openLanes;
+  try { openLanes = loadOpenLanes(localStorage); } catch (e) { openLanes = []; }
+  const openSet = new Set(openLanes);
+
+  // Determine the canonical column order for the breakdown label.
+  const statusOrder = board.columns.map(c => c.status);
+
   const fragment = document.createDocumentFragment();
 
   for (const lane of board.lanes) {
@@ -4028,86 +4038,101 @@ function renderBoard(board, container) {
     laneEl.className = 'bv-lane';
     laneEl.dataset.project = lane.project;
 
-    const laneHeader = document.createElement('div');
-    laneHeader.className = 'bv-lane-header';
-    laneHeader.textContent = lane.label;
-    laneEl.appendChild(laneHeader);
+    const isOpen = openSet.has(lane.project);
+    const cardCount = countLaneCards(board, lane.project);
+    const breakdown = laneStatusBreakdown(board, lane.project);
+    const headerText = formatLaneHeaderLabel(lane.label, cardCount, breakdown, statusOrder);
+
+    const columnsId = 'bv-columns-' + lane.project.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    const laneHeaderBtn = document.createElement('button');
+    laneHeaderBtn.type = 'button';
+    laneHeaderBtn.className = 'bv-lane-header';
+    laneHeaderBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    laneHeaderBtn.setAttribute('aria-controls', columnsId);
+    laneHeaderBtn.textContent = headerText;
+    laneHeaderBtn.dataset.laneProject = lane.project;
+    laneEl.appendChild(laneHeaderBtn);
 
     const columnsEl = document.createElement('div');
     columnsEl.className = 'bv-columns';
+    columnsEl.id = columnsId;
+    if (!isOpen) columnsEl.hidden = true;
 
-    for (const col of board.columns) {
-      const laneCards = col.cards.filter(c => c.project === lane.project);
-      const colEl = document.createElement('div');
-      colEl.className = 'bv-column';
-      colEl.dataset.status = col.status;
+    if (isOpen) {
+      for (const col of board.columns) {
+        const laneCards = col.cards.filter(c => c.project === lane.project);
+        const colEl = document.createElement('div');
+        colEl.className = 'bv-column';
+        colEl.dataset.status = col.status;
 
-      const colHeader = document.createElement('div');
-      colHeader.className = 'bv-column-header';
-      const colTitle = document.createElement('span');
-      colTitle.textContent = col.label;
-      const colCount = document.createElement('span');
-      colCount.className = 'bv-column-count';
-      colCount.textContent = String(laneCards.length);
-      colHeader.appendChild(colTitle);
-      colHeader.appendChild(colCount);
-      colEl.appendChild(colHeader);
+        const colHeader = document.createElement('div');
+        colHeader.className = 'bv-column-header';
+        const colTitle = document.createElement('span');
+        colTitle.textContent = col.label;
+        const colCount = document.createElement('span');
+        colCount.className = 'bv-column-count';
+        colCount.textContent = String(laneCards.length);
+        colHeader.appendChild(colTitle);
+        colHeader.appendChild(colCount);
+        colEl.appendChild(colHeader);
 
-      const cardsEl = document.createElement('div');
-      cardsEl.className = 'bv-column-cards';
+        const cardsEl = document.createElement('div');
+        cardsEl.className = 'bv-column-cards';
 
-      for (const card of laneCards) {
-        const note = card.note;
-        const a = document.createElement('a');
-        a.className = 'bv-card';
-        a.href = '#';
-        a.dataset.noteId = String(note.id);
-        a.setAttribute('role', 'button');
-        a.setAttribute('aria-label', note.title + ' — ' + col.label);
+        for (const card of laneCards) {
+          const note = card.note;
+          const a = document.createElement('a');
+          a.className = 'bv-card';
+          a.href = '#';
+          a.dataset.noteId = String(note.id);
+          a.setAttribute('role', 'button');
+          a.setAttribute('aria-label', note.title + ' — ' + col.label);
 
-        const titleEl = document.createElement('div');
-        titleEl.className = 'bv-card-title';
-        titleEl.textContent = note.title;
-        a.appendChild(titleEl);
+          const titleEl = document.createElement('div');
+          titleEl.className = 'bv-card-title';
+          titleEl.textContent = note.title;
+          a.appendChild(titleEl);
 
-        const metaEl = document.createElement('div');
-        metaEl.className = 'bv-card-meta';
+          const metaEl = document.createElement('div');
+          metaEl.className = 'bv-card-meta';
 
-        if (card.priority != null) {
-          const priEl = document.createElement('span');
-          priEl.className = 'bv-card-priority';
-          priEl.textContent = 'P' + card.priority;
-          metaEl.appendChild(priEl);
-        }
-
-        const dateEl = document.createElement('span');
-        dateEl.className = 'bv-card-date';
-        dateEl.textContent = relativeDate(note.updated_at);
-        metaEl.appendChild(dateEl);
-
-        a.appendChild(metaEl);
-
-        // Other tags (not status-*, project-*, priority-*)
-        const otherTags = (note.tags || []).filter(t =>
-          !t.startsWith('status-') && !t.startsWith('project-') && !t.startsWith('priority-')
-        );
-        if (otherTags.length > 0) {
-          const tagsEl = document.createElement('div');
-          tagsEl.className = 'bv-card-tags';
-          for (const tag of otherTags) {
-            const tagEl = document.createElement('span');
-            tagEl.className = 'bv-card-tag';
-            tagEl.textContent = tag;
-            tagsEl.appendChild(tagEl);
+          if (card.priority != null) {
+            const priEl = document.createElement('span');
+            priEl.className = 'bv-card-priority';
+            priEl.textContent = 'P' + card.priority;
+            metaEl.appendChild(priEl);
           }
-          a.appendChild(tagsEl);
+
+          const dateEl = document.createElement('span');
+          dateEl.className = 'bv-card-date';
+          dateEl.textContent = relativeDate(note.updated_at);
+          metaEl.appendChild(dateEl);
+
+          a.appendChild(metaEl);
+
+          // Other tags (not status-*, project-*, priority-*)
+          const otherTags = (note.tags || []).filter(t =>
+            !t.startsWith('status-') && !t.startsWith('project-') && !t.startsWith('priority-')
+          );
+          if (otherTags.length > 0) {
+            const tagsEl = document.createElement('div');
+            tagsEl.className = 'bv-card-tags';
+            for (const tag of otherTags) {
+              const tagEl = document.createElement('span');
+              tagEl.className = 'bv-card-tag';
+              tagEl.textContent = tag;
+              tagsEl.appendChild(tagEl);
+            }
+            a.appendChild(tagsEl);
+          }
+
+          cardsEl.appendChild(a);
         }
 
-        cardsEl.appendChild(a);
+        colEl.appendChild(cardsEl);
+        columnsEl.appendChild(colEl);
       }
-
-      colEl.appendChild(cardsEl);
-      columnsEl.appendChild(colEl);
     }
 
     laneEl.appendChild(columnsEl);
@@ -4115,6 +4140,18 @@ function renderBoard(board, container) {
   }
 
   container.appendChild(fragment);
+}
+
+// Toggle a lane's collapsed/expanded state and re-render the board in place.
+function toggleBoardLane(projectKey) {
+  if (!_boardCurrentBoard) return;
+  const body = document.getElementById('board-body');
+  if (!body) return;
+  let openLanes;
+  try { openLanes = loadOpenLanes(localStorage); } catch (e) { openLanes = []; }
+  const next = toggleLane(openLanes, projectKey);
+  try { saveOpenLanes(localStorage, next); } catch (e) {}
+  renderBoard(_boardCurrentBoard, body);
 }
 
 function toggleBoardView() {
@@ -4161,6 +4198,16 @@ function initBoardView() {
     toggleBoardView();
   });
 }
+
+// Board lane header click — toggle the lane's collapsed/expanded state.
+// Delegated so it survives re-renders (renderBoard rebuilds the DOM each toggle).
+document.addEventListener('click', function(e) {
+  const btn = e.target.closest('button.bv-lane-header');
+  if (!btn) return;
+  e.preventDefault();
+  const projectKey = btn.dataset.laneProject;
+  if (projectKey) toggleBoardLane(projectKey);
+});
 
 // Board card click — open the note
 document.addEventListener('click', function(e) {

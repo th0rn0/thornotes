@@ -486,7 +486,11 @@ body {
 .bv-error { padding: 24px; text-align: center; color: var(--color-error); font-size: 13px; }
 .bv-empty { padding: 24px; text-align: center; color: var(--text-dim); font-size: 13px; }
 .bv-lane { margin-bottom: 16px; }
-.bv-lane-header { font-size: 13px; font-weight: 600; color: var(--text); padding: 4px 0 6px; border-bottom: 1px solid var(--border-light); margin-bottom: 8px; }
+.bv-lane-header { font: inherit; font-size: 13px; font-weight: 600; color: var(--text); padding: 6px 8px 6px 22px; border: 1px solid var(--border-light); border-radius: 3px; margin-bottom: 8px; background: var(--bg-hover); width: 100%; text-align: left; cursor: pointer; display: flex; align-items: center; gap: 6px; position: relative; }
+.bv-lane-header:hover { background: var(--bg-active-folder); border-color: var(--accent); }
+.bv-lane-header:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.bv-lane-header::before { content: '▶'; position: absolute; left: 8px; top: 50%; transform: translateY(-50%); font-size: 9px; color: var(--text-dim); transition: transform 0.15s; }
+.bv-lane-header[aria-expanded="true"]::before { transform: translateY(-50%) rotate(90deg); }
 .bv-columns { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 8px; }
 .bv-column { min-width: 180px; max-width: 240px; flex-shrink: 0; display: flex; flex-direction: column; }
 .bv-column-header { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.3px; color: var(--text-dim); padding: 4px 6px; background: var(--bg-hover); border-radius: 3px 3px 0 0; display: flex; justify-content: space-between; align-items: center; }

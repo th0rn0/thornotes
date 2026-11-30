@@ -288,6 +288,8 @@ If your notes use `status-*` and `project-*` tags to track work, the **Board** v
 
 Click the **Board** button in the sidebar toolbar to open it. Click it again to return to the normal view. The toggle remembers its last state, so if you left it on it is still on next time you open Thornotes.
 
+**Lanes start collapsed.** On first visit every project lane is shown as a single clickable header button with the project name and card count (for example `Thornotes · 7`); click a header to expand that lane's status columns in place, and click it again to collapse it. Any number of lanes can be open at once, and the expansion state is remembered across page reloads and across leaving and returning to the Board view, so a lane you never touched stays collapsed while the ones you opened stay open.
+
 **Tag convention.**
 
 - **Columns** are `status-*` tags. The suffix is humanised: `status-in-review` becomes the "In review" column. Fixed column order: Todo, Ready, Running, In review, Blocked, Done, Archived. Any other status you invent appears after those, alphabetically.
