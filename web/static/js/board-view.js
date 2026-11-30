@@ -210,6 +210,136 @@ function buildBoard(notes) {
   return { columns, lanes: laneList, totalCards, excludedNoStatus };
 }
 
+// ── Collapsible-lane state helpers ──────────────────────────────────────────
+// Pure functions over the `boardOpenLanes` localStorage payload.
+// The payload is a JSON array of lane keys (project suffixes or '__no_project__').
+// Missing, corrupt, or non-array values are treated as [] (all collapsed).
+// None of these functions throw on bad input.
+
+const BOARD_OPEN_LANES_KEY = 'boardOpenLanes';
+
+/**
+ * Read the list of open lane keys from a storage-like object.
+ * Returns a deduplicated array of strings. Never throws.
+ * @param {{ getItem: (k: string) => string | null }} storage
+ * @returns {string[]}
+ */
+function loadOpenLanes(storage) {
+  if (!storage || typeof storage.getItem !== 'function') return [];
+  let raw;
+  try { raw = storage.getItem(BOARD_OPEN_LANES_KEY); } catch (e) { return []; }
+  if (raw == null || raw === '') return [];
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch (e) { return []; }
+  if (!Array.isArray(parsed)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of parsed) {
+    if (typeof item !== 'string' || item === '') continue;
+    if (!seen.has(item)) { seen.add(item); out.push(item); }
+  }
+  return out;
+}
+
+/**
+ * Write the list of open lane keys to storage. Never throws.
+ * @param {{ setItem: (k: string, v: string) => void }} storage
+ * @param {string[]} lanes
+ */
+function saveOpenLanes(storage, lanes) {
+  if (!storage || typeof storage.setItem !== 'function') return;
+  const arr = Array.isArray(lanes) ? lanes : [];
+  const clean = [];
+  const seen = new Set();
+  for (const item of arr) {
+    if (typeof item !== 'string' || item === '') continue;
+    if (!seen.has(item)) { seen.add(item); clean.push(item); }
+  }
+  try { storage.setItem(BOARD_OPEN_LANES_KEY, JSON.stringify(clean)); } catch (e) {}
+}
+
+/**
+ * Toggle a lane key in an open-lanes list. Returns a NEW array (does not mutate).
+ * @param {string[]} lanes
+ * @param {string} key
+ * @returns {string[]}
+ */
+function toggleLane(lanes, key) {
+  const arr = Array.isArray(lanes) ? lanes : [];
+  if (typeof key !== 'string' || key === '') return arr.slice();
+  const idx = arr.indexOf(key);
+  if (idx === -1) return arr.concat([key]);
+  const next = arr.slice();
+  next.splice(idx, 1);
+  return next;
+}
+
+/**
+ * Count the total number of cards in one lane across all columns.
+ * @param {Object} board - the result of buildBoard()
+ * @param {string} projectKey - lane key (project suffix or '__no_project__')
+ * @returns {number}
+ */
+function countLaneCards(board, projectKey) {
+  if (!board || !Array.isArray(board.columns)) return 0;
+  let total = 0;
+  for (const col of board.columns) {
+    if (!Array.isArray(col.cards)) continue;
+    for (const card of col.cards) {
+      if (card && card.project === projectKey) total++;
+    }
+  }
+  return total;
+}
+
+/**
+ * Per-status card counts for one lane. Returns an object keyed by status suffix.
+ * @param {Object} board
+ * @param {string} projectKey
+ * @returns {Object<string, number>}
+ */
+function laneStatusBreakdown(board, projectKey) {
+  const out = {};
+  if (!board || !Array.isArray(board.columns)) return out;
+  for (const col of board.columns) {
+    if (!Array.isArray(col.cards)) continue;
+    let n = 0;
+    for (const card of col.cards) {
+      if (card && card.project === projectKey) n++;
+    }
+    if (n > 0) out[col.status] = n;
+  }
+  return out;
+}
+
+/**
+ * Format a lane header label: "Label · N" with an optional per-status breakdown
+ * appended when it fits on one line. The breakdown is always "a todo · b running"
+ * style, statuses in column order, only statuses with cards.
+ * @param {string} label
+ * @param {number} count
+ * @param {Object<string, number>} breakdown
+ * @param {string[]} statusOrder - column order (from columnOrder())
+ * @returns {string}
+ */
+function formatLaneHeaderLabel(label, count, breakdown, statusOrder) {
+  const base = label + ' · ' + count;
+  if (!breakdown || typeof breakdown !== 'object') return base;
+  const order = Array.isArray(statusOrder) ? statusOrder : [];
+  const keys = Object.keys(breakdown).filter(k => breakdown[k] > 0);
+  if (keys.length === 0) return base;
+  // Sort by the canonical column order; unknowns sort alphabetically at the end.
+  const idx = new Map(order.map((s, i) => [s, i]));
+  keys.sort((a, b) => {
+    const ai = idx.has(a) ? idx.get(a) : Number.MAX_SAFE_INTEGER;
+    const bi = idx.has(b) ? idx.get(b) : Number.MAX_SAFE_INTEGER;
+    if (ai !== bi) return ai - bi;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  const parts = keys.map(k => breakdown[k] + ' ' + humaniseStatus(k).toLowerCase());
+  return base + '  —  ' + parts.join(' · ');
+}
+
 // CommonJS export for the Node.js test runner — no-op in browsers.
 if (typeof module !== 'undefined') {
   module.exports = {
@@ -221,5 +351,12 @@ if (typeof module !== 'undefined') {
     extractStatus,
     extractProject,
     KNOWN_STATUSES,
+    BOARD_OPEN_LANES_KEY,
+    loadOpenLanes,
+    saveOpenLanes,
+    toggleLane,
+    countLaneCards,
+    laneStatusBreakdown,
+    formatLaneHeaderLabel,
   };
 }

@@ -13,6 +13,13 @@ const {
   extractStatus,
   extractProject,
   KNOWN_STATUSES,
+  BOARD_OPEN_LANES_KEY,
+  loadOpenLanes,
+  saveOpenLanes,
+  toggleLane,
+  countLaneCards,
+  laneStatusBreakdown,
+  formatLaneHeaderLabel,
 } = require('./board-view.js');
 
 // ── columnOrder ──────────────────────────────────────────────────────────────
@@ -274,5 +281,236 @@ describe('buildBoard', () => {
     const lastCol = board.columns[knownCount];
     assert.equal(lastCol.status, 'on-fire');
     assert.equal(lastCol.label, 'On fire');
+  });
+});
+
+// ── loadOpenLanes ────────────────────────────────────────────────────────────
+
+function makeStorage(initial) {
+  const store = Object.create(null);
+  if (initial && typeof initial === 'object') {
+    for (const [k, v] of Object.entries(initial)) store[k] = v;
+  }
+  return {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem(k, v) { store[k] = String(v); },
+    _store: store,
+  };
+}
+
+describe('loadOpenLanes', () => {
+  it('returns [] when key is missing', () => {
+    assert.deepEqual(loadOpenLanes(makeStorage({})), []);
+  });
+
+  it('returns [] on empty string', () => {
+    const s = makeStorage({ [BOARD_OPEN_LANES_KEY]: '' });
+    assert.deepEqual(loadOpenLanes(s), []);
+  });
+
+  it('returns [] on corrupt JSON', () => {
+    const s = makeStorage({ [BOARD_OPEN_LANES_KEY]: '{not json' });
+    assert.deepEqual(loadOpenLanes(s), []);
+  });
+
+  it('returns [] when value is not an array', () => {
+    const s = makeStorage({ [BOARD_OPEN_LANES_KEY]: '"just a string"' });
+    assert.deepEqual(loadOpenLanes(s), []);
+  });
+
+  it('returns [] when value is an object, not an array', () => {
+    const s = makeStorage({ [BOARD_OPEN_LANES_KEY]: '{"alpha":true}' });
+    assert.deepEqual(loadOpenLanes(s), []);
+  });
+
+  it('parses a valid array of strings', () => {
+    const s = makeStorage({ [BOARD_OPEN_LANES_KEY]: '["alpha","__no_project__"]' });
+    assert.deepEqual(loadOpenLanes(s), ['alpha', '__no_project__']);
+  });
+
+  it('filters out non-string entries', () => {
+    const s = makeStorage({ [BOARD_OPEN_LANES_KEY]: '["alpha",42,null,"beta"]' });
+    assert.deepEqual(loadOpenLanes(s), ['alpha', 'beta']);
+  });
+
+  it('filters out empty strings', () => {
+    const s = makeStorage({ [BOARD_OPEN_LANES_KEY]: '["alpha","","beta"]' });
+    assert.deepEqual(loadOpenLanes(s), ['alpha', 'beta']);
+  });
+
+  it('deduplicates entries', () => {
+    const s = makeStorage({ [BOARD_OPEN_LANES_KEY]: '["alpha","beta","alpha"]' });
+    assert.deepEqual(loadOpenLanes(s), ['alpha', 'beta']);
+  });
+
+  it('returns [] when storage is null', () => {
+    assert.deepEqual(loadOpenLanes(null), []);
+  });
+
+  it('returns [] when storage throws on getItem', () => {
+    const bad = { getItem() { throw new Error('denied'); } };
+    assert.deepEqual(loadOpenLanes(bad), []);
+  });
+});
+
+// ── saveOpenLanes ────────────────────────────────────────────────────────────
+
+describe('saveOpenLanes', () => {
+  it('writes a JSON array of strings', () => {
+    const s = makeStorage({});
+    saveOpenLanes(s, ['alpha', 'beta']);
+    assert.equal(s._store[BOARD_OPEN_LANES_KEY], '["alpha","beta"]');
+  });
+
+  it('writes [] for an empty array', () => {
+    const s = makeStorage({});
+    saveOpenLanes(s, []);
+    assert.equal(s._store[BOARD_OPEN_LANES_KEY], '[]');
+  });
+
+  it('filters out non-string and empty entries', () => {
+    const s = makeStorage({});
+    saveOpenLanes(s, ['alpha', 42, '', null, 'beta']);
+    assert.equal(s._store[BOARD_OPEN_LANES_KEY], '["alpha","beta"]');
+  });
+
+  it('deduplicates entries', () => {
+    const s = makeStorage({});
+    saveOpenLanes(s, ['alpha', 'beta', 'alpha']);
+    assert.equal(s._store[BOARD_OPEN_LANES_KEY], '["alpha","beta"]');
+  });
+
+  it('does nothing when storage is null', () => {
+    // must not throw
+    saveOpenLanes(null, ['alpha']);
+  });
+
+  it('does not throw when setItem throws', () => {
+    const bad = { setItem() { throw new Error('quota'); } };
+    saveOpenLanes(bad, ['alpha']);
+  });
+
+  it('round-trips through loadOpenLanes', () => {
+    const s = makeStorage({});
+    saveOpenLanes(s, ['alpha', '__no_project__']);
+    assert.deepEqual(loadOpenLanes(s), ['alpha', '__no_project__']);
+  });
+});
+
+// ── toggleLane ───────────────────────────────────────────────────────────────
+
+describe('toggleLane', () => {
+  it('adds a missing key', () => {
+    assert.deepEqual(toggleLane([], 'alpha'), ['alpha']);
+  });
+
+  it('removes a present key', () => {
+    assert.deepEqual(toggleLane(['alpha', 'beta'], 'alpha'), ['beta']);
+  });
+
+  it('does not mutate the input array', () => {
+    const input = ['alpha', 'beta'];
+    const out = toggleLane(input, 'alpha');
+    assert.deepEqual(input, ['alpha', 'beta']);
+    assert.deepEqual(out, ['beta']);
+  });
+
+  it('returns a copy when key is empty', () => {
+    const input = ['alpha'];
+    const out = toggleLane(input, '');
+    assert.deepEqual(out, ['alpha']);
+    assert.notEqual(out, input);
+  });
+
+  it('treats non-array input as empty and toggles the key', () => {
+    assert.deepEqual(toggleLane(null, 'alpha'), ['alpha']);
+    assert.deepEqual(toggleLane(undefined, 'alpha'), ['alpha']);
+  });
+});
+
+// ── countLaneCards ───────────────────────────────────────────────────────────
+
+describe('countLaneCards', () => {
+  const board = buildBoard([
+    { id: 1, title: 'A', tags: ['status-todo', 'project-alpha'], updated_at: '2026-01-01T00:00:00Z' },
+    { id: 2, title: 'B', tags: ['status-done', 'project-alpha'], updated_at: '2026-01-01T00:00:00Z' },
+    { id: 3, title: 'C', tags: ['status-todo', 'project-beta'], updated_at: '2026-01-01T00:00:00Z' },
+    { id: 4, title: 'D', tags: ['status-running'], updated_at: '2026-01-01T00:00:00Z' },
+  ]);
+
+  it('counts cards in a named lane', () => {
+    assert.equal(countLaneCards(board, 'alpha'), 2);
+    assert.equal(countLaneCards(board, 'beta'), 1);
+  });
+
+  it('counts cards in the __no_project__ lane', () => {
+    assert.equal(countLaneCards(board, '__no_project__'), 1);
+  });
+
+  it('returns 0 for a lane that does not exist', () => {
+    assert.equal(countLaneCards(board, 'gamma'), 0);
+  });
+
+  it('returns 0 when board is null', () => {
+    assert.equal(countLaneCards(null, 'alpha'), 0);
+  });
+});
+
+// ── laneStatusBreakdown ──────────────────────────────────────────────────────
+
+describe('laneStatusBreakdown', () => {
+  const board = buildBoard([
+    { id: 1, title: 'A', tags: ['status-todo', 'project-alpha'], updated_at: '2026-01-01T00:00:00Z' },
+    { id: 2, title: 'B', tags: ['status-todo', 'project-alpha'], updated_at: '2026-01-01T00:00:00Z' },
+    { id: 3, title: 'C', tags: ['status-done', 'project-alpha'], updated_at: '2026-01-01T00:00:00Z' },
+    { id: 4, title: 'D', tags: ['status-todo', 'project-beta'], updated_at: '2026-01-01T00:00:00Z' },
+  ]);
+
+  it('returns per-status counts for a lane', () => {
+    assert.deepEqual(laneStatusBreakdown(board, 'alpha'), { todo: 2, done: 1 });
+  });
+
+  it('omits statuses with zero cards', () => {
+    const bd = laneStatusBreakdown(board, 'beta');
+    assert.deepEqual(bd, { todo: 1 });
+    assert.equal('done' in bd, false);
+  });
+
+  it('returns {} for a lane that does not exist', () => {
+    assert.deepEqual(laneStatusBreakdown(board, 'gamma'), {});
+  });
+
+  it('returns {} when board is null', () => {
+    assert.deepEqual(laneStatusBreakdown(null, 'alpha'), {});
+  });
+});
+
+// ── formatLaneHeaderLabel ────────────────────────────────────────────────────
+
+describe('formatLaneHeaderLabel', () => {
+  it('formats label and count with no breakdown', () => {
+    assert.equal(formatLaneHeaderLabel('Alpha', 7, {}, []), 'Alpha · 7');
+  });
+
+  it('formats label and count with null breakdown', () => {
+    assert.equal(formatLaneHeaderLabel('Alpha', 7, null, []), 'Alpha · 7');
+  });
+
+  it('includes per-status breakdown in column order', () => {
+    const bd = { done: 1, todo: 3, running: 2 };
+    const label = formatLaneHeaderLabel('Alpha', 6, bd, KNOWN_STATUSES);
+    assert.equal(label, 'Alpha · 6  —  3 todo · 2 running · 1 done');
+  });
+
+  it('places unknown statuses after known ones, alphabetically', () => {
+    const bd = { 'on-fire': 1, todo: 2 };
+    const label = formatLaneHeaderLabel('Alpha', 3, bd, KNOWN_STATUSES);
+    assert.equal(label, 'Alpha · 3  —  2 todo · 1 on fire');
+  });
+
+  it('skips statuses with zero count', () => {
+    const bd = { todo: 2, done: 0 };
+    const label = formatLaneHeaderLabel('Alpha', 2, bd, KNOWN_STATUSES);
+    assert.equal(label, 'Alpha · 2  —  2 todo');
   });
 });
