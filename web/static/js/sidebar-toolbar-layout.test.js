@@ -55,3 +55,21 @@ test('every toolbar button is a direct child of the toolbar (grid, not wrapped)'
     'create-note-btn', 'create-folder-btn', 'import-btn', 'board-toggle-btn', 'shared-links-btn',
   ], 'the five actions the grid was sized for, in the order the toolbar draws them');
 });
+
+test('the journal section sits directly under the toolbar buttons, above search', () => {
+  // Thorno: "put journals under the top buttons" — the journal toolbar belongs
+  // right below the five action buttons, not below the search box.
+  const start = css.indexOf('<div class="sidebar" id="sidebar">');
+  assert.notEqual(start, -1, 'no sidebar markup in app.html');
+  const sidebar = css.slice(start, css.indexOf('<div class="tree" id="tree">', start));
+  const at = (needle) => {
+    const i = sidebar.indexOf(needle);
+    assert.notEqual(i, -1, `missing ${needle} in the sidebar`);
+    return i;
+  };
+  const toolbar = at('<div class="sidebar-toolbar">');
+  const journal = at('id="journal-section"');
+  const search = at('<div class="sidebar-search">');
+  assert.ok(toolbar < journal, 'journal section must come after the toolbar buttons');
+  assert.ok(journal < search, 'journal section must come before the search box');
+});
