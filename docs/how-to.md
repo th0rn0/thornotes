@@ -284,22 +284,73 @@ Tags let you cross-reference notes across folders. A note in `work/projects/` ca
 
 ## Board view
 
-If your notes use `status-*` and `project-*` tags to track work, the **Board** view renders them as a kanban-style board: columns for statuses and swimlanes for projects, on one screen.
+The **Board** view is a kanban board backed by a markdown file. A board is one file on disk,
+`_kanban/<board-id>.md` under your notes directory (for example `notes/<user-id>/_kanban/dev-team.md`).
+`_kanban` is a reserved, protected directory: it is not shown in the folder tree, its files are not
+indexed as notes, and it cannot be created or renamed as a folder or a note name. The file is the
+source of truth — everything the board view shows is parsed from it, and every change you make on
+the board rewrites it.
 
-Click the **Board** button in the sidebar toolbar to open it. Click it again to return to the note you had open — the board and a note share one pane, so opening a note from the sidebar or clicking a board card also closes the board rather than showing both at once. The toggle remembers its last state, so if you left it on it is still on next time you open Thornotes.
+Click the **Board** button in the sidebar toolbar to open the view, and click it again to return to
+the note you had open (the board and a note share one pane). The toggle remembers its last state. If
+you have more than one board, a picker in the board header switches between them.
 
-**Lanes start collapsed.** On first visit every project lane is shown as a single clickable header button with the project name and card count (for example `Thornotes · 7`); click a header to expand that lane's status columns in place, and click it again to collapse it. Any number of lanes can be open at once, and the expansion state is remembered across page reloads and across leaving and returning to the Board view, so a lane you never touched stays collapsed while the ones you opened stay open.
+### The board file — schema kanban/v1
 
-**Tag convention.**
+```markdown
+---
+kanban: v1
+id: dev-team
+title: Dev Team
+columns:
+  - todo
+  - ready
+  - running
+  - in-review
+  - blocked
+  - done
+  - archived
+---
 
-- **Columns** are `status-*` tags. The suffix is humanised: `status-in-review` becomes the "In review" column. Fixed column order: Todo, Ready, Running, In review, Blocked, Done, Archived. Any other status you invent appears after those, alphabetically.
-- **Swimlanes** are `project-*` tags. The suffix is shown as-is (title-cased): `project-thornotes` → "Thornotes". A note with several project tags appears under the alphabetically first one, so it is on the board exactly once.
-- **No `status-*` tag** → the note does not appear on the board. The board shows work items, not the whole vault.
-- **Status but no project** → the note appears in a "No project" lane, so work is not hidden.
+# Dev Team
 
-Cards show the note title, priority (`P<nn>` when a `priority-pNN` tag exists), a relative date, and any other tags as chips. Click a card to open the note.
+## todo
 
-This is a view, not a schema change: no new fields, no new endpoints, no migration. The board reads the same `/api/v1/notes/all` endpoint the rest of the app uses and groups the results on the client.
+| id | title | lane | priority | owner | tags | updated |
+| --- | --- | --- | --- | --- | --- | --- |
+| k_1a2b3c4d | Fix the login redirect | Thornotes | 50 | eng-manager | bug, auth | 2026-12-27T10:00:00Z |
+```
+
+- **Columns** are declared once in the frontmatter `columns:` list and appear as `## <column>` sections
+  in that order. A new board gets `todo, ready, running, in-review, blocked, done, archived`. An empty
+  column still has its heading and table header.
+- **Cards** are rows of the table in their column's section. Fields: `id` (server-assigned `k_` + 8 hex,
+  stable across moves), `title`, `lane` (the swimlane), `priority` (integer), `owner`, `tags`
+  (comma-separated) and `updated` (RFC3339 UTC, set on every write). Row order inside a column is the
+  card order; `|` in a cell is written `\|`.
+- A file that breaks the schema — an undeclared column, a malformed row, a duplicate card id — fails
+  to load with an error naming the line. Nothing is silently dropped.
+
+### Working on the board
+
+- **Lanes.** Swimlanes come from each card's `lane` field, sorted alphabetically, with a **No lane**
+  lane last when a card has no lane. Lanes start collapsed: click a lane header (for example
+  `Thornotes · 5  —  2 todo · 1 running`) to expand its columns in place; the open lanes are
+  remembered in `localStorage`.
+- **Add a ticket.** The `+` button in a column header opens an inline form (title required; lane and
+  priority optional). Submitting writes the card into that column of the board file.
+- **Move a ticket.** Drag a card onto another column's area, or use the column dropdown on the card
+  (the keyboard/no-drag path). Either way the row moves to the new `## <column>` section of the file.
+- **Live updates.** Every write notifies the server's event stream (`kanban_changed`), so the board
+  refreshes in your other open tabs and in any client that is watching, without a reload.
+- **Other clients.** The same boards are available over the MCP server (`list_boards`, `get_board`,
+  `create_board`, `add_card`, `move_card`) — an AI agent adds or moves a ticket and the board view
+  updates on the next event.
+
+A board with no boards yet shows a **Create board** form; the board id is derived from the title
+(`Dev Team` → `dev-team`).
+
+---
 
 ---
 
@@ -554,6 +605,9 @@ The MCP endpoint is at `https://your-instance.example.com/mcp`. Create a `readwr
 | `find_folders` | Search folders by name substring |
 | `find_notes_by_tag` | Find notes matching one or more tags |
 | `list_tags` | List all tags in use |
+| `kanban_schema` | The kanban/v1 board contract as JSON |
+| `list_boards` | Every kanban board: id, title, columns, card count |
+| `get_board` | One board with its columns and cards |
 
 **Write tools** (`readwrite` tokens only):
 
@@ -568,6 +622,17 @@ The MCP endpoint is at `https://your-instance.example.com/mcp`. Create a `readwr
 | `rename_folder` | Rename a folder (all file paths updated atomically) |
 | `move_folder` | Move a folder to a different parent |
 | `delete_folder` | Delete a folder and all its contents |
+| `create_board` | Create a kanban board file under `_kanban/` |
+| `add_card` | Add a ticket to a board column |
+| `move_card` | Move a ticket to another column (and edit its fields) |
+
+### Kanban boards over MCP
+
+The kanban/v1 schema is **sent to every MCP client in the `initialize` response** as `instructions`,
+so an assistant knows the board layout and the tools before it calls anything. The same text is the
+`kanban://schema` resource (listed in `resources/list`), and the `kanban_schema` tool returns it as
+JSON. Boards live in the reserved `_kanban/` directory and are not notes: use the board tools, not
+`list_notes`/`get_note`, and expect boards not to appear in the folder tree or in search.
 
 ### Notes as resources
 

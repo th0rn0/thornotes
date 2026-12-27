@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/th0rn0/thornotes/internal/apperror"
 	"github.com/th0rn0/thornotes/internal/auth"
+	"github.com/th0rn0/thornotes/internal/kanban"
 	"github.com/th0rn0/thornotes/internal/model"
 	"github.com/th0rn0/thornotes/internal/notes"
 	"github.com/th0rn0/thornotes/internal/repository"
@@ -62,13 +63,22 @@ func (s *mcpSessions) remove(id string) {
 //	DELETE /mcp  — terminate a session
 type MCPHandler struct {
 	notes    *notes.Service
+	hub      EventNotifier
 	sessions mcpSessions
 }
 
-func NewMCPHandler(notes *notes.Service) *MCPHandler {
+func NewMCPHandler(notes *notes.Service, hub EventNotifier) *MCPHandler {
 	return &MCPHandler{
 		notes:    notes,
+		hub:      hub,
 		sessions: mcpSessions{ids: make(map[string]struct{})},
+	}
+}
+
+// notifyKanban tells open board views that a board file changed.
+func (h *MCPHandler) notifyKanban(userID int64) {
+	if h.hub != nil {
+		h.hub.Notify(userID, "kanban_changed")
 	}
 }
 
@@ -146,6 +156,9 @@ type mcpInitializeResult struct {
 	ProtocolVersion string          `json:"protocolVersion"`
 	ServerInfo      mcpServerInfo   `json:"serverInfo"`
 	Capabilities    mcpCapabilities `json:"capabilities"`
+	// Instructions carries the kanban/v1 schema verbatim, so every connecting
+	// agent has the board contract without having to call a tool first.
+	Instructions string `json:"instructions,omitempty"`
 }
 
 type mcpTool struct {
@@ -348,6 +361,7 @@ func (h *MCPHandler) handleInitialize(req rpcRequest) rpcResponse {
 			Tools:     map[string]any{"listChanged": false},
 			Resources: map[string]any{"listChanged": false},
 		},
+		Instructions: kanban.SchemaText(),
 	})
 }
 
@@ -549,6 +563,80 @@ func (h *MCPHandler) handleToolsList(req rpcRequest) rpcResponse {
 				"id": prop("integer", "ID of the folder to delete."),
 			}, []string{"id"}),
 		},
+		// ── Kanban board tools ───────────────────────────────────────────────────
+		// Boards are markdown files under the reserved _kanban directory. The
+		// schema (kanban/v1) is sent in the initialize response's instructions
+		// and repeated here so a client that only lists tools still sees it.
+		{
+			Name: "kanban_schema",
+			Description: "Return the kanban/v1 board schema as JSON: version, directory, default_columns, " +
+				"card_fields, tools and an example board file. The same schema is sent in the MCP initialize " +
+				"response (instructions) and served as the kanban://schema resource. " +
+				"A board is one markdown file at _kanban/<board-id>.md; cards are rows of a GFM table under " +
+				"## <column> headings; columns are declared in the YAML frontmatter.",
+			InputSchema: jsonSchema(nil, nil),
+		},
+		{
+			Name: "list_boards",
+			Description: "List every kanban board in the user's _kanban directory. " +
+				"Returns an array of objects: id (board id, the filename without .md), title, columns (ordered), cards (count). " +
+				"Boards are not notes: they have no note id, are not in the folder tree and are not searchable.",
+			InputSchema: jsonSchema(nil, nil),
+		},
+		{
+			Name: "get_board",
+			Description: "Fetch one kanban board with its columns and cards. " +
+				"Returns {id, title, columns: [name...], cards: [{id, column, title, lane, priority, owner, tags, updated}]}. " +
+				"Use list_boards to discover board ids first.",
+			InputSchema: jsonSchema(map[string]any{
+				"board": prop("string", "Board id (from list_boards), e.g. \"dev-team\"."),
+			}, []string{"board"}),
+		},
+		{
+			Name: "create_board",
+			Description: "Create a new kanban board file at _kanban/<id>.md. Requires a readwrite API token. " +
+				"The board starts empty. Columns default to todo, ready, running, in-review, blocked, done, archived. " +
+				"Returns the created board object.",
+			InputSchema: jsonSchema(map[string]any{
+				"title":   prop("string", "Board title shown in the UI. Required."),
+				"id":      prop("string", "Board id: [a-z0-9][a-z0-9-]{0,63}. Optional — derived from title when omitted."),
+				"columns": strArrayProp("Ordered column names. Optional — the default seven columns when omitted."),
+			}, []string{"title"}),
+		},
+		{
+			Name: "add_card",
+			Description: "Add a ticket to a column of a board. Requires a readwrite API token. " +
+				"The board file is rewritten on disk immediately and the card gets a server-assigned id (k_ + 8 hex). " +
+				"Returns the created card. Use move_card to move or edit it afterwards.",
+			InputSchema: jsonSchema(map[string]any{
+				"board":    prop("string", "Board id."),
+				"title":    prop("string", "Card title, one line. Required."),
+				"column":   prop("string", "Column to place the card in. Required; must be one of the board's columns."),
+				"lane":     prop("string", "Swimlane label (free text). Optional."),
+				"priority": prop("integer", "Priority number; higher sorts first. Optional."),
+				"owner":    prop("string", "Owner (free text). Optional."),
+				"tags":     strArrayProp("Tags. Optional."),
+			}, []string{"board", "title", "column"}),
+		},
+		{
+			Name: "move_card",
+			Description: "Move a card to a column and/or position, and optionally edit its fields. Requires a readwrite API token. " +
+				"The board file is rewritten on disk immediately. Only the fields you pass are changed. " +
+				"position is the 0-based index inside the destination column (omit = end of column when changing column, " +
+				"otherwise keep the card's place). Returns the updated card.",
+			InputSchema: jsonSchema(map[string]any{
+				"board":          prop("string", "Board id."),
+				"card_id":        prop("string", "Card id (k_...)."),
+				"column":         prop("string", "Destination column. Omit to leave the card in its column."),
+				"position":       prop("integer", "0-based position inside the destination column. Optional."),
+				"title":          prop("string", "New title. Optional."),
+				"lane":           prop("string", "New lane. Optional."),
+				"owner":          prop("string", "New owner. Optional."),
+				"priority":       prop("integer", "New priority. Optional."),
+				"clear_priority": prop("boolean", "Set true to remove the priority. Optional."),
+				"tags":           strArrayProp("New tag list (replaces the old one). Optional."),
+			}, []string{"board", "card_id"}),
+		},
 	}
 	return rpcOK(req.ID, map[string]any{"tools": tools})
 }
@@ -564,6 +652,9 @@ var writeTools = map[string]bool{
 	"rename_folder": true,
 	"move_folder":   true,
 	"delete_folder": true,
+	"create_board":  true,
+	"add_card":      true,
+	"move_card":     true,
 }
 
 // handleToolsCall dispatches a tools/call to the named tool.
@@ -980,6 +1071,115 @@ func (h *MCPHandler) handleToolsCall(r *http.Request, req rpcRequest, user *mode
 		}
 		return rpcOK(req.ID, toolResult(fmt.Sprintf("folder %d and all its contents deleted", args.ID)))
 
+	// ── Kanban board tools ────────────────────────────────────────────────────
+	case "kanban_schema":
+		text, _ := json.MarshalIndent(kanban.Schema(), "", "  ")
+		return rpcOK(req.ID, toolResult(string(text)))
+
+	case "list_boards":
+		boards, err := h.notes.ListBoards(ctx, userID, userUUID)
+		if err != nil {
+			return rpcErr(req.ID, rpcInternalError, errorString(err))
+		}
+		text, _ := json.Marshal(boards)
+		return rpcOK(req.ID, toolResult(string(text)))
+
+	case "get_board":
+		var args struct {
+			Board string `json:"board"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.Board == "" {
+			return rpcErr(req.ID, rpcInvalidParams, "board is required")
+		}
+		board, err := h.notes.GetBoard(ctx, userID, userUUID, args.Board)
+		if err != nil {
+			return rpcErr(req.ID, rpcInternalError, errorString(err))
+		}
+		text, _ := json.Marshal(board)
+		return rpcOK(req.ID, toolResult(string(text)))
+
+	case "create_board":
+		var args struct {
+			ID      string   `json:"id"`
+			Title   string   `json:"title"`
+			Columns []string `json:"columns"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.Title == "" {
+			return rpcErr(req.ID, rpcInvalidParams, "title is required")
+		}
+		board, err := h.notes.CreateBoard(ctx, userID, userUUID, notes.CreateBoardInput{
+			ID:      args.ID,
+			Title:   args.Title,
+			Columns: args.Columns,
+		})
+		if err != nil {
+			return rpcErr(req.ID, rpcInternalError, errorString(err))
+		}
+		h.notifyKanban(userID)
+		text, _ := json.Marshal(board)
+		return rpcOK(req.ID, toolResult(string(text)))
+
+	case "add_card":
+		var args struct {
+			Board    string   `json:"board"`
+			Title    string   `json:"title"`
+			Column   string   `json:"column"`
+			Lane     string   `json:"lane"`
+			Priority *int     `json:"priority"`
+			Owner    string   `json:"owner"`
+			Tags     []string `json:"tags"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.Board == "" || args.Title == "" || args.Column == "" {
+			return rpcErr(req.ID, rpcInvalidParams, "board, title and column are required")
+		}
+		_, card, err := h.notes.AddCard(ctx, userID, userUUID, args.Board, notes.AddCardInput{
+			Title:    args.Title,
+			Column:   args.Column,
+			Lane:     args.Lane,
+			Priority: args.Priority,
+			Owner:    args.Owner,
+			Tags:     args.Tags,
+		})
+		if err != nil {
+			return rpcErr(req.ID, rpcInternalError, errorString(err))
+		}
+		h.notifyKanban(userID)
+		text, _ := json.Marshal(card)
+		return rpcOK(req.ID, toolResult(string(text)))
+
+	case "move_card":
+		var args struct {
+			Board         string    `json:"board"`
+			CardID        string    `json:"card_id"`
+			Column        *string   `json:"column"`
+			Position      *int      `json:"position"`
+			Title         *string   `json:"title"`
+			Lane          *string   `json:"lane"`
+			Owner         *string   `json:"owner"`
+			Priority      *int      `json:"priority"`
+			ClearPriority bool      `json:"clear_priority"`
+			Tags          *[]string `json:"tags"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.Board == "" || args.CardID == "" {
+			return rpcErr(req.ID, rpcInvalidParams, "board and card_id are required")
+		}
+		_, card, err := h.notes.UpdateCard(ctx, userID, userUUID, args.Board, args.CardID, notes.CardPatch{
+			Title:         args.Title,
+			Column:        args.Column,
+			Position:      args.Position,
+			Lane:          args.Lane,
+			Owner:         args.Owner,
+			Priority:      args.Priority,
+			ClearPriority: args.ClearPriority,
+			Tags:          args.Tags,
+		})
+		if err != nil {
+			return rpcErr(req.ID, rpcInternalError, errorString(err))
+		}
+		h.notifyKanban(userID)
+		text, _ := json.Marshal(card)
+		return rpcOK(req.ID, toolResult(string(text)))
+
 	default:
 		return rpcErr(req.ID, rpcMethodNotFound, "unknown tool: "+params.Name)
 	}
@@ -996,7 +1196,13 @@ func (h *MCPHandler) handleResourcesList(r *http.Request, req rpcRequest, userID
 	if err != nil {
 		return rpcErr(req.ID, rpcInternalError, "authz filter failed")
 	}
-	resources := make([]mcpResource, 0, len(items))
+	resources := make([]mcpResource, 0, len(items)+1)
+	resources = append(resources, mcpResource{
+		URI:         "kanban://schema",
+		Name:        "kanban/v1 schema",
+		Description: "The kanban board contract: file format, columns, card fields and board tools",
+		MimeType:    "text/markdown",
+	})
 	for _, item := range items {
 		desc := ""
 		if len(item.Tags) > 0 {
@@ -1019,6 +1225,14 @@ func (h *MCPHandler) handleResourcesRead(r *http.Request, req rpcRequest, userID
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return rpcErr(req.ID, rpcInvalidParams, "invalid params")
+	}
+
+	if params.URI == "kanban://schema" {
+		return rpcOK(req.ID, map[string]any{
+			"contents": []mcpTextContent{
+				{Type: "text", Text: kanban.SchemaText()},
+			},
+		})
 	}
 
 	const prefix = "note://"

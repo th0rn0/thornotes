@@ -13,6 +13,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 	"github.com/th0rn0/thornotes/internal/apperror"
+	"github.com/th0rn0/thornotes/internal/kanban"
 	"github.com/th0rn0/thornotes/internal/model"
 	"github.com/th0rn0/thornotes/internal/wikilinks"
 )
@@ -678,6 +679,16 @@ func (s *Service) walkUserTree(userUUID string) (diskTree, error) {
 			return nil
 		}
 		name := d.Name()
+		if rel == userUUID+"/"+kanban.DirName {
+			// The reserved kanban directory. Its board files are not notes: the
+			// walk skips the subtree and records it as unknown (like a dot-dir)
+			// so no row can ever be deleted against it.
+			tree.unknown = append(tree.unknown, rel)
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if strings.HasPrefix(name, ".") {
 			// Dot-prefixed entries are not walked: the store keeps its own
 			// infrastructure there (.thornotes-trash, .thornotes-*.tmp). They are

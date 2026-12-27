@@ -43,6 +43,9 @@ type testClient struct {
 	// notesDir is the FileStore root, so a test can assert the archive bytes
 	// against the real files on disk rather than against the API's view.
 	notesDir string
+	// hub is the SSE hub the router was built with, so a test can subscribe
+	// and assert on events the handlers published.
+	hub *hub.Hub
 }
 
 func newTestClient(t testing.TB) *testClient {
@@ -107,7 +110,8 @@ func newTestClientWithOptions(t testing.TB, allowRegistration bool, shareLimits 
 	staticSub, err := iofs.Sub(thornotes.StaticFS, "web/static")
 	require.NoError(t, err)
 
-	h := router.New(authSvc, notesSvc, apiTokenRepo, userRepo, rateLimiter, shareLimiter, tmpl, http.FS(staticSub), hub.New(), false, false, &stubDBHealth{}, context.Background(), "test")
+	notifyHub := hub.New()
+	h := router.New(authSvc, notesSvc, apiTokenRepo, userRepo, rateLimiter, shareLimiter, tmpl, http.FS(staticSub), notifyHub, false, false, &stubDBHealth{}, context.Background(), "test")
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 
@@ -118,6 +122,7 @@ func newTestClientWithOptions(t testing.TB, allowRegistration bool, shareLimits 
 		httpClient: &http.Client{Jar: jar},
 		pool:       pool,
 		notesDir:   notesDir,
+		hub:        notifyHub,
 	}
 }
 
