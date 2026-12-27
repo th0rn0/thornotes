@@ -123,6 +123,12 @@ func ValidateBoard(b *Board) error {
 	if strings.TrimSpace(b.Title) == "" {
 		return fmt.Errorf("board title is required")
 	}
+	// Render writes the title into the "# <title>" heading line, so a newline
+	// would emit a line Parse cannot read back. Reject it here and in Parse so
+	// the store never writes a board file it cannot parse.
+	if strings.ContainsAny(b.Title, "\r\n") {
+		return fmt.Errorf("board title must be a single line")
+	}
 	if len(b.Columns) == 0 {
 		return fmt.Errorf("board must declare at least one column")
 	}
@@ -207,6 +213,9 @@ func Parse(content string) (*Board, error) {
 	}
 	if strings.TrimSpace(b.Title) == "" {
 		return nil, fmt.Errorf("line 2: board title is required")
+	}
+	if strings.ContainsAny(b.Title, "\r\n") {
+		return nil, fmt.Errorf("line 2: board title must be a single line")
 	}
 	if len(b.Columns) == 0 {
 		return nil, fmt.Errorf("line 2: columns must list at least one column")
