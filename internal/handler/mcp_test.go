@@ -294,7 +294,8 @@ func TestMCP_ToolsList(t *testing.T) {
 		tool := t2.(map[string]interface{})
 		names[tool["name"].(string)] = true
 	}
-	for _, want := range []string{"list_notes", "get_note", "search_notes", "list_folders", "create_note", "update_note"} {
+	for _, want := range []string{"list_notes", "get_note", "search_notes", "list_folders", "create_note", "update_note",
+		"kanban_schema", "list_boards", "get_board", "create_board", "add_card", "move_card"} {
 		assert.True(t, names[want], "expected tool %q in list", want)
 	}
 }
@@ -2167,11 +2168,14 @@ func TestMCP_ReadOnlyToken_RejectsAllWriteTools(t *testing.T) {
 		{"rename_folder", map[string]interface{}{"id": 1, "name": "blocked"}},
 		{"move_folder", map[string]interface{}{"id": 1}},
 		{"delete_folder", map[string]interface{}{"id": 1}},
+		{"create_board", map[string]interface{}{"title": "scope-leak-attempt"}},
+		{"add_card", map[string]interface{}{"board": "scope-leak", "title": "blocked", "column": "todo"}},
+		{"move_card", map[string]interface{}{"board": "scope-leak", "card_id": "k_00000000", "column": "done"}},
 	}
 	// Sentinel: keep this count in sync with the writeTools map in mcp.go.
 	// If a new write tool is added to writeTools without updating this
 	// table, this assertion fails and forces the test to be extended.
-	require.Len(t, cases, 9, "writeTools count drifted — sync this table with mcp.go writeTools")
+	require.Len(t, cases, 12, "writeTools count drifted — sync this table with mcp.go writeTools")
 
 	id := 100
 	for _, tc := range cases {
@@ -2222,12 +2226,15 @@ func TestMCP_ReadOnlyToken_AllowsReadTools(t *testing.T) {
 		{"find_notes_by_tag", map[string]interface{}{"tags": []string{"scope-leak-check"}}},
 		{"list_tags", map[string]interface{}{}},
 		{"get_links", map[string]interface{}{"id": 1}},
+		{"kanban_schema", map[string]interface{}{}},
+		{"list_boards", map[string]interface{}{}},
+		{"get_board", map[string]interface{}{"board": "does-not-exist"}},
 	}
 	// Sentinel symmetric with RejectsAllWriteTools — keep in sync with the
 	// read-tool dispatch cases in mcp.go. If a new read tool is added without
 	// updating this table the gate-precision contract is no longer fully
 	// pinned for that tool, so this assertion fails to force the update.
-	require.Len(t, cases, 8, "read-tool count drifted — sync this table with mcp.go read-tool dispatch")
+	require.Len(t, cases, 11, "read-tool count drifted — sync this table with mcp.go read-tool dispatch")
 
 	id := 200
 	for _, tc := range cases {

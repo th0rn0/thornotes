@@ -82,7 +82,8 @@ func New(
 	notesH := handler.NewNotesHandler(notesSvc)
 	shareH := handler.NewShareHandler(notesSvc, tmpl)
 	accountH := handler.NewAccountHandler(apiTokenRepo)
-	mcpH := handler.NewMCPHandler(notesSvc)
+	mcpH := handler.NewMCPHandler(notesSvc, h)
+	kanbanH := handler.NewKanbanHandler(notesSvc, h)
 	eventsH := handler.NewEventsHandler(h, sseShutdown)
 	journalsH := handler.NewJournalsHandler(notesSvc)
 	historyH := handler.NewHistoryHandler(notesSvc)
@@ -266,6 +267,18 @@ func New(
 		journals.POST("", csrfMW, journalsH.Create)
 		journals.DELETE("/:id", csrfMW, journalsH.Delete)
 		journals.GET("/:id/today", journalsH.Today)
+	}
+
+	// Kanban boards — files under the reserved _kanban directory. Writes are
+	// CSRF-protected like every other session write, and notify the SSE hub.
+	kanbanGroup := r.Group("/api/v1/kanban", sessionMW)
+	{
+		kanbanGroup.GET("/schema", kanbanH.Schema)
+		kanbanGroup.GET("/boards", kanbanH.List)
+		kanbanGroup.GET("/boards/:id", kanbanH.Get)
+		kanbanGroup.POST("/boards", csrfMW, kanbanH.Create)
+		kanbanGroup.POST("/boards/:id/cards", csrfMW, kanbanH.AddCard)
+		kanbanGroup.PATCH("/boards/:id/cards/:card", csrfMW, kanbanH.UpdateCard)
 	}
 
 	// Server-Sent Events.

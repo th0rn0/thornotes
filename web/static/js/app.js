@@ -182,6 +182,10 @@ function showApp() {
   if (acToggle) acToggle.checked = localStorage.getItem('autoCollapse') !== 'false';
   restoreSidebarCollapse();
   connectEventSource();
+  // The board pane can already be active from a restored localStorage choice
+  // made while the page was signed out (initBoardView runs at script load, so
+  // its first fetch got a 401). Now that the session exists, fetch it.
+  if (boardViewActive) loadBoardView();
 }
 
 // ── Sidebar toggle ─────────────────────────────────────────────────────────
@@ -271,6 +275,10 @@ function connectEventSource() {
         }
       } catch { /* note may have been deleted */ }
     }
+  });
+
+  _sse.addEventListener('kanban_changed', () => {
+    if (boardViewActive) loadBoardView();
   });
 
   _sse.onerror = () => {
@@ -3980,10 +3988,20 @@ CM6.commands.table = function(ed) {
   view.focus();
 };
 
-// ── Board view ───────────────────────────────────────────────────────────────
+// ── Board view (kanban boards from /api/v1/kanban) ───────────────────────────
+//
+// Boards are markdown files under the reserved _kanban directory (schema
+// kanban/v1). The board view renders one board at a time from
+// GET /api/v1/kanban/boards/:id and writes changes back through the same API:
+// add a ticket in a column, move a ticket by drag-and-drop or the per-card
+// column select. Every write rewrites the .md file and the server notifies
+// kanban_changed over SSE, so other tabs refresh without a reload.
 
 let boardViewLoaded = false;
-let _boardCurrentBoard = null; // cached board data for lane toggle re-renders
+let _boardCurrentRaw = null;   // last board JSON from the server
+let _boardCurrentView = null;  // buildBoardView() render model
+let _boardCurrentId = null;    // board id on screen
+let _boardSummaries = [];      // GET /api/v1/kanban/boards
 
 function relativeDate(dateStr) {
   if (!dateStr) return '';
@@ -4005,70 +4023,167 @@ function relativeDate(dateStr) {
   return diffYr + 'y ago';
 }
 
+function renderBoardPicker() {
+  const picker = document.getElementById('board-picker');
+  if (!picker) return;
+  picker.innerHTML = '';
+  if (_boardSummaries.length < 2) {
+    picker.hidden = true;
+    return;
+  }
+  picker.hidden = false;
+  for (const b of _boardSummaries) {
+    const opt = document.createElement('option');
+    opt.value = b.id;
+    opt.textContent = b.title + ' (' + b.cards + ')';
+    if (b.id === _boardCurrentId) opt.selected = true;
+    picker.appendChild(opt);
+  }
+}
+
 async function loadBoardView() {
   const body = document.getElementById('board-body');
   const loading = document.getElementById('board-loading');
   const summary = document.getElementById('board-summary');
+  const titleEl = document.getElementById('board-title');
 
   if (loading) loading.style.display = '';
   if (summary) summary.textContent = '';
 
   try {
-    const notes = await api('GET', '/api/v1/notes/all');
+    const boards = await api('GET', '/api/v1/kanban/boards');
     if (!boardViewActive) return; // toggled off while loading
+    _boardSummaries = Array.isArray(boards) ? boards : [];
 
-    const board = buildBoard(notes);
-    renderBoard(board, body);
-
-    if (summary) {
-      summary.textContent = board.totalCards + ' notes across ' + board.lanes.length + ' lane' + (board.lanes.length !== 1 ? 's' : '');
+    if (_boardSummaries.length === 0) {
+      _boardCurrentId = null;
+      _boardCurrentRaw = null;
+      _boardCurrentView = null;
+      if (titleEl) titleEl.textContent = 'Boards';
+      renderBoardPicker();
+      renderBoardEmpty(body);
+      boardViewLoaded = true;
+      return;
     }
+
+    let wanted = _boardCurrentId;
+    try {
+      const saved = localStorage.getItem('boardViewCurrentId');
+      if (saved) wanted = wanted || saved;
+    } catch (e) {}
+    if (!_boardSummaries.some(b => b.id === wanted)) wanted = _boardSummaries[0].id;
+
+    await loadBoard(wanted);
     boardViewLoaded = true;
   } catch (err) {
     if (body) {
       body.innerHTML = '';
       const errEl = document.createElement('div');
       errEl.className = 'bv-error';
-      errEl.textContent = 'Failed to load notes.';
+      errEl.textContent = 'Failed to load boards.';
       body.appendChild(errEl);
     }
   }
 }
 
-function renderBoard(board, container) {
+async function loadBoard(id) {
+  const body = document.getElementById('board-body');
+  if (!body || !id) return;
+  try {
+    const board = await api('GET', `/api/v1/kanban/boards/${encodeURIComponent(id)}`);
+    if (!boardViewActive) return;
+    _boardCurrentId = id;
+    try { localStorage.setItem('boardViewCurrentId', id); } catch (e) {}
+    const titleEl = document.getElementById('board-title');
+    if (titleEl) titleEl.textContent = board.title || 'Board';
+    renderBoardPicker();
+    renderBoard(board, body);
+  } catch (err) {
+    body.innerHTML = '';
+    const errEl = document.createElement('div');
+    errEl.className = 'bv-error';
+    errEl.textContent = 'Failed to load board.';
+    body.appendChild(errEl);
+  }
+}
+
+function renderBoardEmpty(container) {
   if (!container) return;
   container.innerHTML = '';
-  _boardCurrentBoard = board;
+  const wrap = document.createElement('div');
+  wrap.className = 'bv-empty';
 
-  if (board.totalCards === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'bv-empty';
-    empty.textContent = 'No status-tagged notes found. Add a status-* tag to a note to see it here.';
-    container.appendChild(empty);
-    return;
+  const msg = document.createElement('p');
+  msg.textContent = 'No kanban boards yet. Boards live as markdown files under _kanban/.';
+  wrap.appendChild(msg);
+
+  const form = document.createElement('form');
+  form.className = 'bv-new-board-form';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'bv-new-board-title';
+  input.placeholder = 'Board title, e.g. Dev Team';
+  input.setAttribute('aria-label', 'New board title');
+  const btn = document.createElement('button');
+  btn.type = 'submit';
+  btn.className = 'bv-new-board-btn';
+  btn.textContent = 'Create board';
+  form.appendChild(input);
+  form.appendChild(btn);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const title = input.value.trim();
+    if (!title) { showNotification('Board title is required', true); return; }
+    try {
+      const board = await api('POST', '/api/v1/kanban/boards', { title });
+      _boardCurrentId = board.id;
+      await loadBoardView();
+      showNotification('Board created');
+    } catch (err) {
+      showNotification('Failed to create board: ' + (err.message || err), true);
+    }
+  });
+  wrap.appendChild(form);
+  container.appendChild(wrap);
+}
+
+function renderBoard(rawBoard, container) {
+  if (!container) return;
+  container.innerHTML = '';
+  _boardCurrentRaw = rawBoard;
+  const view = buildBoardView(rawBoard);
+  _boardCurrentView = view;
+
+  const summary = document.getElementById('board-summary');
+  if (summary) {
+    summary.textContent = view.totalCards + ' ticket' + (view.totalCards !== 1 ? 's' : '') +
+      ' across ' + view.lanes.length + ' lane' + (view.lanes.length !== 1 ? 's' : '');
+  }
+  if (view.stray > 0) {
+    showNotification(view.stray + ' card(s) sit in an undeclared column and are hidden', true);
   }
 
-  // Read persisted open-lane state. First visit = all collapsed.
+  // Read persisted open-lane state. First visit = all collapsed. A board with
+  // no cards shows one open "No lane" lane so the first ticket can be added.
   let openLanes;
   try { openLanes = loadOpenLanes(localStorage); } catch (e) { openLanes = []; }
   const openSet = new Set(openLanes);
-
-  // Determine the canonical column order for the breakdown label.
-  const statusOrder = board.columns.map(c => c.status);
+  const lanes = view.lanes.length ? view.lanes : [{ key: NO_LANE_KEY, label: NO_LANE_LABEL }];
+  const columnOrder = view.columns.map(c => c.name);
 
   const fragment = document.createDocumentFragment();
 
-  for (const lane of board.lanes) {
+  for (const lane of lanes) {
     const laneEl = document.createElement('div');
     laneEl.className = 'bv-lane';
-    laneEl.dataset.project = lane.project;
+    laneEl.dataset.lane = lane.key;
 
-    const isOpen = openSet.has(lane.project);
-    const cardCount = countLaneCards(board, lane.project);
-    const breakdown = laneStatusBreakdown(board, lane.project);
-    const headerText = formatLaneHeaderLabel(lane.label, cardCount, breakdown, statusOrder);
+    const isOpen = view.totalCards === 0 || openSet.has(lane.key);
+    const cardCount = countLaneCards(view, lane.key);
+    const breakdown = laneStatusBreakdown(view, lane.key);
+    const headerText = formatLaneHeaderLabel(lane.label, cardCount, breakdown, columnOrder);
 
-    const columnsId = 'bv-columns-' + lane.project.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const columnsId = 'bv-columns-' + lane.key.replace(/[^a-zA-Z0-9_-]/g, '_');
 
     const laneHeaderBtn = document.createElement('button');
     laneHeaderBtn.type = 'button';
@@ -4076,7 +4191,7 @@ function renderBoard(board, container) {
     laneHeaderBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
     laneHeaderBtn.setAttribute('aria-controls', columnsId);
     laneHeaderBtn.textContent = headerText;
-    laneHeaderBtn.dataset.laneProject = lane.project;
+    laneHeaderBtn.dataset.laneKey = lane.key;
     laneEl.appendChild(laneHeaderBtn);
 
     const columnsEl = document.createElement('div');
@@ -4085,77 +4200,81 @@ function renderBoard(board, container) {
     if (!isOpen) columnsEl.hidden = true;
 
     if (isOpen) {
-      for (const col of board.columns) {
-        const laneCards = col.cards.filter(c => c.project === lane.project);
+      for (const col of view.columns) {
+        const laneCards = laneColumnCards(view, lane.key, col.name);
         const colEl = document.createElement('div');
         colEl.className = 'bv-column';
-        colEl.dataset.status = col.status;
+        colEl.dataset.column = col.name;
+        colEl.dataset.lane = lane.key;
 
         const colHeader = document.createElement('div');
         colHeader.className = 'bv-column-header';
         const colTitle = document.createElement('span');
+        colTitle.className = 'bv-column-label';
         colTitle.textContent = col.label;
         const colCount = document.createElement('span');
         colCount.className = 'bv-column-count';
         colCount.textContent = String(laneCards.length);
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'bv-add-btn';
+        addBtn.textContent = '+';
+        addBtn.title = 'Add ticket to ' + col.label;
+        addBtn.setAttribute('aria-label', 'Add ticket to ' + col.label + ' in ' + lane.label);
+        addBtn.dataset.column = col.name;
         colHeader.appendChild(colTitle);
         colHeader.appendChild(colCount);
+        colHeader.appendChild(addBtn);
         colEl.appendChild(colHeader);
 
         const cardsEl = document.createElement('div');
         cardsEl.className = 'bv-column-cards';
 
         for (const card of laneCards) {
-          const note = card.note;
-          const a = document.createElement('a');
-          a.className = 'bv-card';
-          a.href = '#';
-          a.dataset.noteId = String(note.id);
-          a.setAttribute('role', 'button');
-          a.setAttribute('aria-label', note.title + ' — ' + col.label);
-
-          const titleEl = document.createElement('div');
-          titleEl.className = 'bv-card-title';
-          titleEl.textContent = note.title;
-          a.appendChild(titleEl);
-
-          const metaEl = document.createElement('div');
-          metaEl.className = 'bv-card-meta';
-
-          if (card.priority != null) {
-            const priEl = document.createElement('span');
-            priEl.className = 'bv-card-priority';
-            priEl.textContent = 'P' + card.priority;
-            metaEl.appendChild(priEl);
-          }
-
-          const dateEl = document.createElement('span');
-          dateEl.className = 'bv-card-date';
-          dateEl.textContent = relativeDate(note.updated_at);
-          metaEl.appendChild(dateEl);
-
-          a.appendChild(metaEl);
-
-          // Other tags (not status-*, project-*, priority-*)
-          const otherTags = (note.tags || []).filter(t =>
-            !t.startsWith('status-') && !t.startsWith('project-') && !t.startsWith('priority-')
-          );
-          if (otherTags.length > 0) {
-            const tagsEl = document.createElement('div');
-            tagsEl.className = 'bv-card-tags';
-            for (const tag of otherTags) {
-              const tagEl = document.createElement('span');
-              tagEl.className = 'bv-card-tag';
-              tagEl.textContent = tag;
-              tagsEl.appendChild(tagEl);
-            }
-            a.appendChild(tagsEl);
-          }
-
-          cardsEl.appendChild(a);
+          cardsEl.appendChild(renderCard(card, col.name, col.label, columnOrder));
         }
-
         colEl.appendChild(cardsEl);
+
+        // Inline add-ticket form, hidden until the + button is pressed.
+        const form = document.createElement('form');
+        form.className = 'bv-add-form';
+        form.hidden = true;
+        form.dataset.column = col.name;
+
+        const titleInput = document.createElement('input');
+        titleInput.type = 'text';
+        titleInput.className = 'bv-add-title';
+        titleInput.placeholder = 'Ticket title';
+        titleInput.setAttribute('aria-label', 'Ticket title in ' + col.label);
+        const laneInput = document.createElement('input');
+        laneInput.type = 'text';
+        laneInput.className = 'bv-add-lane';
+        laneInput.placeholder = 'Lane';
+        // Pre-fill the raw lane value, not the title-cased display label:
+        // lane is free text, so "bugfix" and "Bugfix" are two different lanes.
+        laneInput.value = lane.key === NO_LANE_KEY ? '' : lane.key;
+        laneInput.setAttribute('aria-label', 'Lane');
+        const priInput = document.createElement('input');
+        priInput.type = 'text';
+        priInput.inputMode = 'numeric';
+        priInput.className = 'bv-add-priority';
+        priInput.placeholder = 'P';
+        priInput.setAttribute('aria-label', 'Priority (optional)');
+        const submit = document.createElement('button');
+        submit.type = 'submit';
+        submit.className = 'bv-add-submit';
+        submit.textContent = 'Add';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'bv-add-cancel';
+        cancel.textContent = 'Cancel';
+        form.appendChild(titleInput);
+        form.appendChild(laneInput);
+        form.appendChild(priInput);
+        form.appendChild(submit);
+        form.appendChild(cancel);
+        colEl.appendChild(form);
+
         columnsEl.appendChild(colEl);
       }
     }
@@ -4167,16 +4286,118 @@ function renderBoard(board, container) {
   container.appendChild(fragment);
 }
 
+function renderCard(card, columnName, columnLabel, columnOrder) {
+  const el = document.createElement('div');
+  el.className = 'bv-card';
+  el.dataset.cardId = card.id;
+  el.dataset.column = columnName;
+  el.draggable = true;
+  el.setAttribute('role', 'group');
+  el.setAttribute('aria-label', card.title + ' — ' + columnLabel);
+
+  const titleEl = document.createElement('div');
+  titleEl.className = 'bv-card-title';
+  titleEl.textContent = card.title;
+  el.appendChild(titleEl);
+
+  const metaEl = document.createElement('div');
+  metaEl.className = 'bv-card-meta';
+  if (card.priority != null) {
+    const priEl = document.createElement('span');
+    priEl.className = 'bv-card-priority';
+    priEl.textContent = 'P' + card.priority;
+    metaEl.appendChild(priEl);
+  }
+  if (card.owner) {
+    const ownerEl = document.createElement('span');
+    ownerEl.className = 'bv-card-owner';
+    ownerEl.textContent = card.owner;
+    metaEl.appendChild(ownerEl);
+  }
+  const dateEl = document.createElement('span');
+  dateEl.className = 'bv-card-date';
+  dateEl.textContent = relativeDate(card.updated);
+  metaEl.appendChild(dateEl);
+  el.appendChild(metaEl);
+
+  if (card.tags && card.tags.length > 0) {
+    const tagsEl = document.createElement('div');
+    tagsEl.className = 'bv-card-tags';
+    for (const tag of card.tags) {
+      const tagEl = document.createElement('span');
+      tagEl.className = 'bv-card-tag';
+      tagEl.textContent = tag;
+      tagsEl.appendChild(tagEl);
+    }
+    el.appendChild(tagsEl);
+  }
+
+  // Keyboard / no-drag way to move a ticket: a column select on the card.
+  const select = document.createElement('select');
+  select.className = 'bv-move-select';
+  select.setAttribute('aria-label', 'Move "' + card.title + '" to column');
+  for (const name of columnOrder) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = humaniseColumn(name);
+    if (name === columnName) opt.selected = true;
+    select.appendChild(opt);
+  }
+  el.appendChild(select);
+
+  return el;
+}
+
 // Toggle a lane's collapsed/expanded state and re-render the board in place.
-function toggleBoardLane(projectKey) {
-  if (!_boardCurrentBoard) return;
+function toggleBoardLane(laneKey) {
+  if (!_boardCurrentRaw) return;
   const body = document.getElementById('board-body');
   if (!body) return;
   let openLanes;
   try { openLanes = loadOpenLanes(localStorage); } catch (e) { openLanes = []; }
-  const next = toggleLane(openLanes, projectKey);
+  const next = toggleLane(openLanes, laneKey);
   try { saveOpenLanes(localStorage, next); } catch (e) {}
-  renderBoard(_boardCurrentBoard, body);
+  renderBoard(_boardCurrentRaw, body);
+}
+
+async function boardAddCard(column, form) {
+  if (!_boardCurrentId) return;
+  const titleInput = form.querySelector('.bv-add-title');
+  const laneInput = form.querySelector('.bv-add-lane');
+  const priInput = form.querySelector('.bv-add-priority');
+  const built = buildAddCardBody({
+    title: titleInput ? titleInput.value : '',
+    column,
+    lane: laneInput ? laneInput.value : '',
+    priority: priInput ? priInput.value : '',
+  });
+  if (built.error) { showNotification(built.error, true); return; }
+  try {
+    await api('POST', `/api/v1/kanban/boards/${encodeURIComponent(_boardCurrentId)}/cards`, built.body);
+    // Open the lane the ticket landed in, so a board with collapsed lanes
+    // actually shows the card that was just added.
+    try {
+      const laneKey = built.body.lane ? built.body.lane : NO_LANE_KEY;
+      const open = loadOpenLanes(localStorage);
+      if (open.indexOf(laneKey) === -1) saveOpenLanes(localStorage, open.concat([laneKey]));
+    } catch (e) {}
+    await loadBoard(_boardCurrentId);
+    showNotification('Ticket added');
+  } catch (err) {
+    showNotification('Failed to add ticket: ' + (err.message || err), true);
+  }
+}
+
+async function boardMoveCard(cardId, column) {
+  if (!_boardCurrentId || !cardId || !column) return;
+  try {
+    await api('PATCH', `/api/v1/kanban/boards/${encodeURIComponent(_boardCurrentId)}/cards/${encodeURIComponent(cardId)}`, { column });
+    await loadBoard(_boardCurrentId);
+  } catch (err) {
+    showNotification('Failed to move ticket: ' + (err.message || err), true);
+    // Reload so the board shows the server's state rather than the dropped change.
+    await loadBoard(_boardCurrentId);
+  }
 }
 
 function toggleBoardView() {
@@ -4215,28 +4436,109 @@ function initBoardView() {
     e.preventDefault();
     toggleBoardView();
   });
+
+  const picker = document.getElementById('board-picker');
+  if (picker) {
+    picker.addEventListener('change', function() {
+      if (this.value) loadBoard(this.value);
+    });
+  }
 }
 
 // Board lane header click — toggle the lane's collapsed/expanded state.
-// Delegated so it survives re-renders (renderBoard rebuilds the DOM each toggle).
+// Delegated so it survives re-renders (renderBoard rebuilds the DOM).
 document.addEventListener('click', function(e) {
   const btn = e.target.closest('button.bv-lane-header');
   if (!btn) return;
   e.preventDefault();
-  const projectKey = btn.dataset.laneProject;
-  if (projectKey) toggleBoardLane(projectKey);
+  const laneKey = btn.dataset.laneKey;
+  if (laneKey) toggleBoardLane(laneKey);
 });
 
-// Board card click — open the note
+// "+ Add ticket" button — reveal the inline add form in that column.
 document.addEventListener('click', function(e) {
-  const card = e.target.closest('.bv-card');
-  if (!card) return;
+  const btn = e.target.closest('button.bv-add-btn');
+  if (!btn) return;
   e.preventDefault();
-  const noteId = card.dataset.noteId;
-  if (noteId) {
-    // openNote switches the main pane to the note, which closes the board.
-    openNote(parseInt(noteId, 10));
+  const col = btn.closest('.bv-column');
+  if (!col) return;
+  const form = col.querySelector('form.bv-add-form');
+  if (!form) return;
+  form.hidden = false;
+  const input = form.querySelector('.bv-add-title');
+  if (input) input.focus();
+});
+
+// Cancel closes the inline add form.
+document.addEventListener('click', function(e) {
+  const btn = e.target.closest('button.bv-add-cancel');
+  if (!btn) return;
+  e.preventDefault();
+  const form = btn.closest('form.bv-add-form');
+  if (form) form.hidden = true;
+});
+
+// Inline add form submit.
+document.addEventListener('submit', function(e) {
+  const form = e.target.closest('form.bv-add-form');
+  if (!form) return;
+  e.preventDefault();
+  boardAddCard(form.dataset.column, form);
+});
+
+// Per-card column select — the keyboard/no-drag move path.
+document.addEventListener('change', function(e) {
+  const sel = e.target.closest('select.bv-move-select');
+  if (!sel) return;
+  const card = sel.closest('.bv-card');
+  if (!card) return;
+  boardMoveCard(card.dataset.cardId, sel.value);
+});
+
+// Drag-and-drop: a card dragged onto another column moves it there.
+document.addEventListener('dragstart', function(e) {
+  const card = e.target.closest && e.target.closest('.bv-card');
+  if (!card) return;
+  card.classList.add('bv-card-dragging');
+  if (e.dataTransfer) {
+    e.dataTransfer.setData('text/plain', card.dataset.cardId || '');
+    e.dataTransfer.effectAllowed = 'move';
   }
+});
+
+document.addEventListener('dragend', function(e) {
+  const card = e.target.closest && e.target.closest('.bv-card');
+  if (card) card.classList.remove('bv-card-dragging');
+  document.querySelectorAll('.bv-column.bv-drop-target').forEach(el => el.classList.remove('bv-drop-target'));
+});
+
+document.addEventListener('dragover', function(e) {
+  const col = e.target.closest && e.target.closest('.bv-column');
+  if (!col) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+  col.classList.add('bv-drop-target');
+});
+
+document.addEventListener('dragleave', function(e) {
+  const col = e.target.closest && e.target.closest('.bv-column');
+  if (!col) return;
+  if (e.relatedTarget && col.contains(e.relatedTarget)) return;
+  col.classList.remove('bv-drop-target');
+});
+
+document.addEventListener('drop', function(e) {
+  const col = e.target.closest && e.target.closest('.bv-column');
+  if (!col) return;
+  e.preventDefault();
+  col.classList.remove('bv-drop-target');
+  const cardId = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+  const column = col.dataset.column;
+  if (!cardId || !column) return;
+  // A drop back on the card's own column is a no-op, not a write.
+  const cardEl = document.querySelector('.bv-card[data-card-id="' + cardId + '"]');
+  if (cardEl && cardEl.dataset.column === column) return;
+  boardMoveCard(cardId, column);
 });
 
 // Initialise board view toggle on load

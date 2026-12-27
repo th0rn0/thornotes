@@ -12,6 +12,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/th0rn0/thornotes/internal/apperror"
+	"github.com/th0rn0/thornotes/internal/kanban"
 	"github.com/th0rn0/thornotes/internal/model"
 	"github.com/th0rn0/thornotes/internal/repository"
 )
@@ -64,6 +65,12 @@ type Service struct {
 	// tree serialises path-changing mutations per user: subtree operations take
 	// the exclusive side, single-note path writes the shared side.
 	tree treeLocks
+
+	// kanbanMu serialises every write to a board file. Boards live outside the
+	// note tree (no rows, no per-note lock), and a mutation is a read → edit →
+	// whole-file rewrite, so one lock over the operation is what keeps two
+	// concurrent card moves from dropping one of them.
+	kanbanMu sync.Mutex
 }
 
 // SetReconcileDeleteGuard overrides the deletion circuit breaker. A ratio >= 1
@@ -138,10 +145,23 @@ func validateEntryName(kind, name string) error {
 	if strings.HasPrefix(name, ".") {
 		return apperror.BadRequest(kind + " must not start with \".\" — dot-prefixed names are reserved for internal use")
 	}
+	if isReservedKanbanName(name) {
+		return apperror.BadRequest(kind + " must not be named " + kanban.DirName + " — that directory is reserved for kanban boards")
+	}
 	if strings.ContainsAny(name, "/\\\x00") || name == ".." {
 		return apperror.BadRequest(kind + " must not contain path separators")
 	}
 	return nil
+}
+
+// isReservedKanbanName reports whether name is the reserved kanban directory
+// (or the note filename that would collide with it), case-insensitively.
+// Note titles are checked with the same predicate: a note titled "_kanban"
+// is refused even though its slug would not collide, so the reserved name
+// never appears as a vault entry.
+func isReservedKanbanName(name string) bool {
+	n := strings.TrimSpace(name)
+	return strings.EqualFold(n, kanban.DirName) || strings.EqualFold(n, kanban.DirName+".md")
 }
 
 // HashContent returns the SHA-256 hex digest of content.

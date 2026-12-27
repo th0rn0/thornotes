@@ -507,6 +507,31 @@ body {
 .bv-card-tag { font-size: 9px; background: var(--bg-active-folder); color: var(--text-mute); padding: 1px 5px; border-radius: 8px; }
 /* Status label on card — text, never colour alone */
 .bv-card-status { font-size: 9px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.3px; color: var(--text-dim); }
+/* Kanban board controls: board picker, add ticket, move select, drag and drop */
+.bv-board-picker { font-size: 12px; border: 1px solid var(--border); background: var(--bg-input); color: var(--text); padding: 3px 6px; }
+.bv-column-label { flex: 1; }
+.bv-add-btn { border: 1px solid var(--border); background: var(--bg-btn); color: var(--text-btn); font-size: 13px; line-height: 1; padding: 1px 6px; cursor: pointer; border-radius: 3px; }
+.bv-add-btn:hover { background: var(--bg-hover); border-color: var(--accent); }
+.bv-add-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.bv-add-form { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 0; }
+.bv-add-form[hidden] { display: none; }
+.bv-add-form input { font-size: 11px; padding: 3px 4px; border: 1px solid var(--border); background: var(--bg-input); color: var(--text); min-width: 0; }
+.bv-add-title { flex: 1 1 100%; }
+.bv-add-lane { flex: 1 1 55%; }
+.bv-add-priority { flex: 1 1 25%; }
+.bv-add-submit, .bv-add-cancel { font-size: 11px; padding: 2px 8px; border: 1px solid var(--border); background: var(--bg-btn); color: var(--text-btn); cursor: pointer; }
+.bv-add-submit { background: var(--accent); color: var(--text-on-accent); border-color: var(--accent); }
+.bv-add-submit:hover { background: var(--accent-hover); }
+.bv-add-cancel:hover { background: var(--bg-hover); }
+.bv-card-owner { font-size: 10px; color: var(--text-mute); }
+.bv-card[draggable="true"] { cursor: grab; }
+.bv-card.bv-card-dragging { opacity: 0.5; }
+.bv-column.bv-drop-target { outline: 2px dashed var(--accent); outline-offset: -2px; }
+.bv-move-select { margin-top: 6px; width: 100%; font-size: 10px; padding: 2px 4px; border: 1px solid var(--border-light); background: var(--bg-input); color: var(--text-mute); }
+.bv-move-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.bv-new-board-form { display: flex; gap: 6px; justify-content: center; margin-top: 10px; }
+.bv-new-board-form input { font-size: 12px; padding: 6px 8px; border: 1px solid var(--border); background: var(--bg-input); color: var(--text); }
+.bv-new-board-btn { font-size: 12px; padding: 6px 12px; border: 1px solid var(--accent); background: var(--accent); color: var(--text-on-accent); cursor: pointer; }
 
 /* EMPTY STATE */
 .empty-state { display: flex; align-items: center; justify-content: center; flex: 1; color: var(--text-dim); font-size: 13px; }
@@ -781,7 +806,7 @@ body {
         <button id="create-note-btn">+ Note</button>
         <button id="create-folder-btn">+ Folder</button>
         <button id="import-btn" title="Import .md or .zip">↑ Import</button>
-        <button id="board-toggle-btn" title="Board view — show all status-tagged notes as a board" aria-pressed="false">Board</button>
+        <button id="board-toggle-btn" title="Board view — kanban boards from _kanban/" aria-pressed="false">Board</button>
         <button id="shared-links-btn" title="View and manage your shared links">Links</button>
       </div>
       <div class="journal-section" id="journal-section" style="display:none">
@@ -824,11 +849,12 @@ body {
       </div>
       <div id="board-view" role="region" aria-label="Board view">
         <div class="bv-header">
-          <h2 class="bv-title">Board</h2>
+          <h2 class="bv-title" id="board-title">Board</h2>
+          <select id="board-picker" class="bv-board-picker" aria-label="Choose a board" hidden></select>
           <span class="bv-summary" id="board-summary"></span>
         </div>
         <div class="bv-body" id="board-body">
-          <div class="bv-loading" id="board-loading">Loading notes…</div>
+          <div class="bv-loading" id="board-loading">Loading boards…</div>
         </div>
       </div>
       <div id="editor-container" style="display:none; flex:1; flex-direction:column; overflow:hidden;">
