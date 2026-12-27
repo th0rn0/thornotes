@@ -54,6 +54,7 @@ let rootNotes = [];          // notes with no folder
 let searchResults = null;    // null = not in search mode
 let _pendingTablePaste = null; // { from, text, rows } set while paste-convert bar is visible
 let journals = [];           // all journals for current user
+let journalEntry = null;      // { journalId, journalName, date } while a journal entry is open
 let currentFolderViewId = null; // folder ID currently shown in folder view (null = not shown)
 let boardViewActive = false;    // board view is the visible main pane
 let activePane = 'empty';       // which of #editor-pane's four panes is showing
@@ -584,8 +585,9 @@ function applyMainPane(pane) {
 }
 
 // ── Note ops ───────────────────────────────────────────────────────────────
-async function openNote(noteId, { historyMode = 'push', isNew = false } = {}) {
-  const note = await api('GET', `/api/v1/notes/${noteId}`);
+async function openNote(noteInput, { historyMode = 'push', isNew = false } = {}) {
+  const note = (noteInput && typeof noteInput === 'object') ? noteInput : await api('GET', `/api/v1/notes/${noteInput}`);
+  if (!note._journal) resetJournalEditorMode();
   currentNote = note;
   if (isMobile()) closeSidebar();
 
@@ -603,7 +605,7 @@ async function openNote(noteId, { historyMode = 'push', isNew = false } = {}) {
   setSaveStatus('saved');
   syncShareControls();
 
-  loadLinksPanel();
+  if (!note._journal) loadLinksPanel();
 
   if (!editor) {
     const editorArea = document.getElementById('editor-area');
@@ -789,12 +791,15 @@ async function openNote(noteId, { historyMode = 'push', isNew = false } = {}) {
   if (editorPreviewEl) editorPreviewEl.scrollTop = 0;
   applyNoteOpenView(isNew);
 
-  // Update URL to reflect the open note.
-  const deepLink = noteDeepLink(note);
-  if (historyMode === 'push') {
-    history.pushState({ noteId: note.id }, '', deepLink);
-  } else if (historyMode === 'replace') {
-    history.replaceState({ noteId: note.id }, '', deepLink);
+  // Update URL to reflect the open note. A journal entry has no note id, so
+  // it leaves the URL alone.
+  if (!note._journal) {
+    const deepLink = noteDeepLink(note);
+    if (historyMode === 'push') {
+      history.pushState({ noteId: note.id }, '', deepLink);
+    } else if (historyMode === 'replace') {
+      history.replaceState({ noteId: note.id }, '', deepLink);
+    }
   }
   document.title = note.title + ' \u2014 thornotes';
 
@@ -1738,6 +1743,18 @@ function handleSessionExpired() {
 async function autoSave() {
   if (!canAutoSave(sessionExpired, currentNote)) return;  // session is dead or no note loaded
   const content = editor.getValue();
+  if (journalEntry) {
+    try {
+      await api('PUT', `/api/v1/journals/${encodeURIComponent(journalEntry.journalId)}/entries/${journalEntry.date}`, { content });
+      setSaveStatus(computeSaveStatusOnSuccess());
+    } catch (e) {
+      if (e.status === 507) {
+        document.getElementById('disk-full-banner').style.display = 'block';
+      }
+      setSaveStatus(computeSaveStatusOnError());
+    }
+    return;
+  }
   try {
     const res = await api('PATCH', `/api/v1/notes/${currentNote.id}`, {
       content,
@@ -1764,7 +1781,7 @@ function setSaveStatus(state) {
 }
 
 async function onTitleChange() {
-  if (!currentNote) return;
+  if (!currentNote || journalEntry) return;
   const title = document.getElementById('note-title').value.trim();
   if (!title || title === currentNote.title) return;
   const updated = await api('PATCH', `/api/v1/notes/${currentNote.id}`, { title }).catch(() => null);
@@ -1781,7 +1798,7 @@ async function onTitleChange() {
 }
 
 async function onTagsChange() {
-  if (!currentNote) return;
+  if (!currentNote || journalEntry) return;
   const raw = document.getElementById('note-tags').value;
   const tags = raw.split(',').map(t => t.trim()).filter(Boolean);
   await api('PATCH', `/api/v1/notes/${currentNote.id}`, { tags }).catch(() => {});
@@ -3048,6 +3065,41 @@ function renderJournalSection() {
   }
 }
 
+// resetJournalEditorMode leaves journal-entry mode: the title/tags inputs go
+// back to being editable note fields.
+function resetJournalEditorMode() {
+  journalEntry = null;
+  const titleEl = document.getElementById('note-title');
+  const tagsEl = document.getElementById('note-tags');
+  if (titleEl) titleEl.readOnly = false;
+  if (tagsEl) tagsEl.disabled = false;
+}
+
+// openJournalEntry shows one day's journal entry in the editor. A journal
+// entry is not a note: it has no note id, and its autosave goes to
+// PUT /api/v1/journals/:id/entries/:date instead of the notes API.
+async function openJournalEntry(entry) {
+  journalEntry = {
+    journalId: entry.journal_id,
+    journalName: entry.journal_name,
+    date: entry.date,
+  };
+  await openNote({
+    _journal: true,
+    id: null,
+    title: `${entry.journal_name} \u2014 ${entry.date}`,
+    content: entry.content,
+    tags: [],
+    disk_path: `_journals/${entry.journal_id}.md`,
+    content_hash: null,
+    share_token: null,
+  });
+  const titleEl = document.getElementById('note-title');
+  const tagsEl = document.getElementById('note-tags');
+  if (titleEl) titleEl.readOnly = true;
+  if (tagsEl) tagsEl.disabled = true;
+}
+
 async function openTodayJournal() {
   if (journals.length === 0) {
     showManageJournalsModal();
@@ -3059,17 +3111,13 @@ async function openTodayJournal() {
     journalId = journals[0].id;
   } else {
     const sel = document.getElementById('journal-select');
-    journalId = parseInt(sel.value, 10);
+    journalId = sel.value;
   }
 
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const note = await api('GET', `/api/v1/journals/${journalId}/today?tz=${encodeURIComponent(tz)}`);
-    // Ensure the note's folder hierarchy is loaded in the tree.
-    if (note.folder_id) {
-      await ensureFolderLoaded(note.folder_id);
-    }
-    await openNote(note.id);
+    const entry = await api('GET', `/api/v1/journals/${encodeURIComponent(journalId)}/today?tz=${encodeURIComponent(tz)}`);
+    await openJournalEntry(entry);
   } catch (e) {
     showNotification(e.message || 'Could not open today\'s journal entry', true);
   }
@@ -3132,17 +3180,16 @@ async function submitNewJournal() {
     document.getElementById('new-journal-name').value = '';
     renderJournalList();
     renderJournalSection();
-    // Reload folder tree so the new journal root folder appears.
-    await loadFolderTree();
   } catch (e) {
     document.getElementById('journal-error').textContent = e.message || 'Failed to create journal';
   }
 }
 
 async function deleteJournal(id) {
-  if (!confirm('Remove this journal? Your notes and folders will be kept.')) return;
+  if (!confirm('Remove this journal? Its file and all its entries are deleted.')) return;
   try {
-    await api('DELETE', `/api/v1/journals/${id}`);
+    await api('DELETE', `/api/v1/journals/${encodeURIComponent(id)}`);
+    if (journalEntry && journalEntry.journalId === id) resetJournalEditorMode();
     journals = journals.filter(j => j.id !== id);
     renderJournalList();
     renderJournalSection();

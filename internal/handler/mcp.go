@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/th0rn0/thornotes/internal/apperror"
 	"github.com/th0rn0/thornotes/internal/auth"
+	"github.com/th0rn0/thornotes/internal/journal"
 	"github.com/th0rn0/thornotes/internal/kanban"
 	"github.com/th0rn0/thornotes/internal/model"
 	"github.com/th0rn0/thornotes/internal/notes"
@@ -361,7 +362,7 @@ func (h *MCPHandler) handleInitialize(req rpcRequest) rpcResponse {
 			Tools:     map[string]any{"listChanged": false},
 			Resources: map[string]any{"listChanged": false},
 		},
-		Instructions: kanban.SchemaText(),
+		Instructions: kanban.SchemaText() + "\n\n" + journal.SchemaText(),
 	})
 }
 
@@ -637,24 +638,67 @@ func (h *MCPHandler) handleToolsList(req rpcRequest) rpcResponse {
 				"tags":           strArrayProp("New tag list (replaces the old one). Optional."),
 			}, []string{"board", "card_id"}),
 		},
+		// ── Journal tools ────────────────────────────────────────────────────────
+		// Journals are markdown files under the reserved _journals directory;
+		// the journal/v1 schema is sent in initialize instructions.
+		{
+			Name: "journal_schema",
+			Description: "Return the journal/v1 schema as JSON (version, directory, file pattern, entry format, tools, example). " +
+				"The same schema is sent in the MCP initialize instructions and served as the journal://schema resource. " +
+				"A journal is one markdown file at _journals/<journal-id>.md; entries are ## YYYY-MM-DD sections, newest first.",
+			InputSchema: jsonSchema(nil, nil),
+		},
+		{
+			Name:        "list_journals",
+			Description: "List every journal in the user's _journals directory. Returns [{id, name, entries}].",
+			InputSchema: jsonSchema(nil, nil),
+		},
+		{
+			Name:        "get_journal",
+			Description: "Fetch one journal with all its entries: {id, name, entries: [{date, content}]} (newest first).",
+			InputSchema: jsonSchema(map[string]any{
+				"journal": prop("string", "Journal id (from list_journals), e.g. \"main\"."),
+			}, []string{"journal"}),
+		},
+		{
+			Name: "create_journal",
+			Description: "Create a journal file at _journals/<id>.md. Requires a readwrite API token. " +
+				"Returns {id, name, entries: 0}. The id is derived from the name when omitted.",
+			InputSchema: jsonSchema(map[string]any{
+				"name": prop("string", "Journal display name. Required."),
+			}, []string{"name"}),
+		},
+		{
+			Name: "write_journal_entry",
+			Description: "Write (replace) one day's entry in a journal. Requires a readwrite API token. " +
+				"The file is rewritten immediately. date is YYYY-MM-DD; content is the markdown under that day's heading. " +
+				"Returns {journal_id, journal_name, date, content}.",
+			InputSchema: jsonSchema(map[string]any{
+				"journal": prop("string", "Journal id."),
+				"date":    prop("string", "Entry date, YYYY-MM-DD."),
+				"content": prop("string", "Markdown body of the entry (replaces the whole entry for that date)."),
+			}, []string{"journal", "date", "content"}),
+		},
 	}
 	return rpcOK(req.ID, map[string]any{"tools": tools})
 }
 
 // writeTools is the set of tool names that require write permission.
 var writeTools = map[string]bool{
-	"create_note":   true,
-	"update_note":   true,
-	"rename_note":   true,
-	"move_note":     true,
-	"delete_note":   true,
-	"create_folder": true,
-	"rename_folder": true,
-	"move_folder":   true,
-	"delete_folder": true,
-	"create_board":  true,
-	"add_card":      true,
-	"move_card":     true,
+	"create_note":         true,
+	"update_note":         true,
+	"rename_note":         true,
+	"move_note":           true,
+	"delete_note":         true,
+	"create_folder":       true,
+	"rename_folder":       true,
+	"move_folder":         true,
+	"delete_folder":       true,
+	"create_board":        true,
+	"add_card":            true,
+	"move_card":           true,
+	"create_journal":      true,
+	"write_journal_entry": true,
 }
 
 // handleToolsCall dispatches a tools/call to the named tool.
@@ -1180,6 +1224,63 @@ func (h *MCPHandler) handleToolsCall(r *http.Request, req rpcRequest, user *mode
 		text, _ := json.Marshal(card)
 		return rpcOK(req.ID, toolResult(string(text)))
 
+	// ── Journal tools ─────────────────────────────────────────────────────────
+	case "journal_schema":
+		text, _ := json.MarshalIndent(journal.Schema(), "", "  ")
+		return rpcOK(req.ID, toolResult(string(text)))
+
+	case "list_journals":
+		journals, err := h.notes.ListJournals(ctx, userID, userUUID)
+		if err != nil {
+			return rpcErr(req.ID, rpcInternalError, errorString(err))
+		}
+		text, _ := json.Marshal(journals)
+		return rpcOK(req.ID, toolResult(string(text)))
+
+	case "get_journal":
+		var args struct {
+			Journal string `json:"journal"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.Journal == "" {
+			return rpcErr(req.ID, rpcInvalidParams, "journal is required")
+		}
+		j, err := h.notes.GetJournal(ctx, userID, userUUID, args.Journal)
+		if err != nil {
+			return rpcErr(req.ID, rpcInternalError, errorString(err))
+		}
+		text, _ := json.Marshal(j)
+		return rpcOK(req.ID, toolResult(string(text)))
+
+	case "create_journal":
+		var args struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.Name == "" {
+			return rpcErr(req.ID, rpcInvalidParams, "name is required")
+		}
+		j, err := h.notes.CreateJournal(ctx, userID, userUUID, args.Name)
+		if err != nil {
+			return rpcErr(req.ID, rpcInternalError, errorString(err))
+		}
+		text, _ := json.Marshal(j)
+		return rpcOK(req.ID, toolResult(string(text)))
+
+	case "write_journal_entry":
+		var args struct {
+			Journal string `json:"journal"`
+			Date    string `json:"date"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.Journal == "" || args.Date == "" {
+			return rpcErr(req.ID, rpcInvalidParams, "journal and date are required")
+		}
+		entry, err := h.notes.SetJournalEntry(ctx, userID, userUUID, args.Journal, args.Date, args.Content)
+		if err != nil {
+			return rpcErr(req.ID, rpcInternalError, errorString(err))
+		}
+		text, _ := json.Marshal(entry)
+		return rpcOK(req.ID, toolResult(string(text)))
+
 	default:
 		return rpcErr(req.ID, rpcMethodNotFound, "unknown tool: "+params.Name)
 	}
@@ -1201,6 +1302,12 @@ func (h *MCPHandler) handleResourcesList(r *http.Request, req rpcRequest, userID
 		URI:         "kanban://schema",
 		Name:        "kanban/v1 schema",
 		Description: "The kanban board contract: file format, columns, card fields and board tools",
+		MimeType:    "text/markdown",
+	})
+	resources = append(resources, mcpResource{
+		URI:         "journal://schema",
+		Name:        "journal/v1 schema",
+		Description: "The journal contract: file format, dated entries and journal tools",
 		MimeType:    "text/markdown",
 	})
 	for _, item := range items {
@@ -1231,6 +1338,13 @@ func (h *MCPHandler) handleResourcesRead(r *http.Request, req rpcRequest, userID
 		return rpcOK(req.ID, map[string]any{
 			"contents": []mcpTextContent{
 				{Type: "text", Text: kanban.SchemaText()},
+			},
+		})
+	}
+	if params.URI == "journal://schema" {
+		return rpcOK(req.ID, map[string]any{
+			"contents": []mcpTextContent{
+				{Type: "text", Text: journal.SchemaText()},
 			},
 		})
 	}

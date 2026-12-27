@@ -8,6 +8,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 	"github.com/th0rn0/thornotes/internal/apperror"
+	"github.com/th0rn0/thornotes/internal/journal"
 	"github.com/th0rn0/thornotes/internal/kanban"
 	"github.com/th0rn0/thornotes/internal/model"
 	"github.com/th0rn0/thornotes/internal/wikilinks"
@@ -35,6 +36,9 @@ func (s *Service) createNoteWithSlug(ctx context.Context, userID int64, userUUID
 	}
 	if isReservedKanbanName(title) {
 		return nil, apperror.BadRequest("note title must not be named " + kanban.DirName + " — that directory is reserved for kanban boards")
+	}
+	if isReservedJournalName(title) {
+		return nil, apperror.BadRequest("note title must not be named " + journal.DirName + " — that directory is reserved for journals")
 	}
 	if err := validateEntryName("note filename", slug); err != nil {
 		return nil, err
@@ -298,6 +302,9 @@ func (s *Service) applyMetadataUpdate(ctx context.Context, userID int64, userUUI
 	if title != "" && title != note.Title {
 		if isReservedKanbanName(title) {
 			return nil, "", "", apperror.BadRequest("note title must not be named " + kanban.DirName + " — that directory is reserved for kanban boards")
+		}
+		if isReservedJournalName(title) {
+			return nil, "", "", apperror.BadRequest("note title must not be named " + journal.DirName + " — that directory is reserved for journals")
 		}
 		// The create path rejects this length, and the heading may not state
 		// more than headingTitle will read back, so a title that could not

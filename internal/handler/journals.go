@@ -9,6 +9,8 @@ import (
 	"github.com/th0rn0/thornotes/internal/notes"
 )
 
+// JournalsHandler serves the journal API. A journal is a markdown file under
+// the reserved _journals directory (schema journal/v1); it is not a note.
 type JournalsHandler struct {
 	svc *notes.Service
 }
@@ -21,9 +23,10 @@ type createJournalRequest struct {
 	Name string `json:"name"`
 }
 
+// List returns every journal: id, name, entries.
 func (h *JournalsHandler) List(c *gin.Context) {
 	user := ginUser(c)
-	journals, err := h.svc.ListJournals(c.Request.Context(), user.ID)
+	journals, err := h.svc.ListJournals(c.Request.Context(), user.ID, user.UUID)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -31,6 +34,7 @@ func (h *JournalsHandler) List(c *gin.Context) {
 	c.JSON(http.StatusOK, journals)
 }
 
+// Create creates a journal file from a name.
 func (h *JournalsHandler) Create(c *gin.Context) {
 	user := ginUser(c)
 	var req createJournalRequest
@@ -38,36 +42,27 @@ func (h *JournalsHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	journal, err := h.svc.CreateJournal(c.Request.Context(), user.ID, user.UUID, req.Name)
+	j, err := h.svc.CreateJournal(c.Request.Context(), user.ID, user.UUID, req.Name)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, journal)
+	c.JSON(http.StatusCreated, j)
 }
 
+// Delete removes a journal file.
 func (h *JournalsHandler) Delete(c *gin.Context) {
 	user := ginUser(c)
-	id, err := ginParamInt64(c, "id")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
-		return
-	}
-	if err := h.svc.DeleteJournal(c.Request.Context(), user.ID, id); err != nil {
+	if err := h.svc.DeleteJournal(c.Request.Context(), user.ID, user.UUID, c.Param("id")); err != nil {
 		writeError(c, err)
 		return
 	}
 	c.Status(http.StatusNoContent)
 }
 
+// Today returns today's entry, creating the dated section if it does not exist.
 func (h *JournalsHandler) Today(c *gin.Context) {
 	user := ginUser(c)
-	id, err := ginParamInt64(c, "id")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
-		return
-	}
-
 	loc := time.UTC
 	if tz := c.Query("tz"); tz != "" {
 		parsed, err := time.LoadLocation(tz)
@@ -77,11 +72,30 @@ func (h *JournalsHandler) Today(c *gin.Context) {
 		}
 		loc = parsed
 	}
-
-	note, err := h.svc.TodayEntry(c.Request.Context(), user.ID, user.UUID, id, loc)
+	entry, err := h.svc.TodayEntry(c.Request.Context(), user.ID, user.UUID, c.Param("id"), loc)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, note)
+	c.JSON(http.StatusOK, entry)
+}
+
+type putEntryRequest struct {
+	Content string `json:"content"`
+}
+
+// PutEntry writes (replaces) one day's entry: PUT /api/v1/journals/:id/entries/:date.
+func (h *JournalsHandler) PutEntry(c *gin.Context) {
+	user := ginUser(c)
+	var req putEntryRequest
+	if err := readJSON(c, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	entry, err := h.svc.SetJournalEntry(c.Request.Context(), user.ID, user.UUID, c.Param("id"), c.Param("date"), req.Content)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, entry)
 }

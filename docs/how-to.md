@@ -456,17 +456,53 @@ Deleting the folder, or deleting any folder above it, also closes the link witho
 
 ## Journals
 
-Journals are for regular writing: daily logs, work diaries, mood tracking. Each journal entry is automatically organized into a date-based folder hierarchy.
+Journals are for regular writing: daily logs, work diaries, mood tracking. A journal is **one
+markdown file** under a protected, hidden directory — `<notes-root>/_journals/<journal-id>.md`
+(schema **journal/v1**) — not a note: it never appears in the folder tree, in search, or in the
+notes API. The file is the single source of truth for its name and entries, and it is what the
+Journal controls and the MCP journal tools read and write.
 
-**Create a journal.** Click **Journals** in the sidebar, then **+ New Journal**. Give it a name (e.g. "Daily", "Work Log").
+**Create a journal.** Click the ⚙ next to **Today** in the sidebar's Journal section, type a name
+(e.g. "Daily", "Work Log") and press **+ Add**. The file `_journals/daily.md` is written
+immediately.
 
-**Write today's entry.** Select your journal from the dropdown, then click **Today**. Thornotes creates the entry at `Journals/{journal}/{year}/{MM - Month}/{DD - Weekday}.md` (e.g. `Journals/Personal/2025/01 - January/07 - Tuesday.md`) and opens it in the editor. Click Today on the same day and you get the same note back.
+**Write today's entry.** Pick your journal from the dropdown, then click **Today**. Thornotes
+opens today's entry (`## YYYY-MM-DD` section) in the editor — creating the dated section if it does
+not exist yet — and every edit is saved straight back into the journal file. Click Today again on
+the same day and you get the same section back.
 
-Entries are automatically tagged with `journal entry` and the journal name, so a search for either tag finds them without navigating the folder tree. There is no tag browser (see [Using tags](#using-tags)); tag filtering goes through search.
+**The file format.**
 
-You can have multiple journals, a personal one, a work one, a fitness log, each with its own independent history.
-
+```markdown
 ---
+journal: v1
+id: main
+name: Main
+---
+
+# Main
+
+## 2026-12-27
+
+Today's entry markdown.
+
+## 2026-12-26
+
+An earlier entry.
+```
+
+Entries are `## YYYY-MM-DD` sections, newest first; the markdown under a heading is that day's
+entry. A malformed date heading or a duplicate date fails to parse with the line number. `_journals`
+is reserved: creating a folder or note named `_journals` is refused.
+
+**API and MCP.** `GET /api/v1/journals` (list), `POST /api/v1/journals` (`{name}`), `DELETE
+/api/v1/journals/:id`, `GET /api/v1/journals/:id/today?tz=` (today's entry, creating it),
+`PUT /api/v1/journals/:id/entries/:date` (`{content}`). The journal/v1 schema is sent in the MCP
+`initialize` instructions, served as `journal://schema`, returned by `journal_schema`, and the
+tools are `list_journals`, `get_journal`, `create_journal`, `write_journal_entry` (writes refused
+for read-only tokens).
+
+You can have multiple journals, a personal one, a work one, a fitness log, each its own file.
 
 ## Version history
 

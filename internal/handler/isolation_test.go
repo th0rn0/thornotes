@@ -37,7 +37,7 @@ type isolationFixture struct {
 	client    *testClient
 	noteID    int64
 	folderID  int64
-	journalID int64
+	journalID string
 }
 
 func isolationLogin(t *testing.T, c *testClient, username string) {
@@ -97,13 +97,16 @@ func isolationCreateFolder(t *testing.T, c *testClient, name string) int64 {
 	return folder.ID
 }
 
-func isolationCreateJournal(t *testing.T, c *testClient, name string) int64 {
+func isolationCreateJournal(t *testing.T, c *testClient, name string) string {
 	t.Helper()
 	resp := c.do(t, http.MethodPost, "/api/v1/journals", map[string]any{"name": name})
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
-	var journal model.Journal
+	var journal struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
 	decodeInto(t, resp, &journal)
-	require.NotZero(t, journal.ID)
+	require.NotEmpty(t, journal.ID)
 	return journal.ID
 }
 
@@ -401,7 +404,7 @@ func TestIsolation_Context_DoesNotLeak(t *testing.T) {
 func TestIsolation_DeleteJournal_OtherUserDenied(t *testing.T) {
 	f := newIsolationFixture(t)
 
-	resp := f.client.do(t, http.MethodDelete, "/api/v1/journals/"+i64str(f.journalID), nil)
+	resp := f.client.do(t, http.MethodDelete, "/api/v1/journals/"+f.journalID, nil)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 	resp.Body.Close()
 
@@ -416,12 +419,12 @@ func TestIsolation_DeleteJournal_OtherUserDenied(t *testing.T) {
 func TestIsolation_JournalToday_OtherUserDenied(t *testing.T) {
 	f := newIsolationFixture(t)
 
-	resp := f.client.do(t, http.MethodGet, "/api/v1/journals/"+i64str(f.journalID)+"/today", nil)
+	resp := f.client.do(t, http.MethodGet, "/api/v1/journals/"+f.journalID+"/today", nil)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "bob must not open alice's journal")
 	resp.Body.Close()
 
 	f.asAlice(t)
-	resp = f.client.do(t, http.MethodGet, "/api/v1/journals/"+i64str(f.journalID)+"/today", nil)
+	resp = f.client.do(t, http.MethodGet, "/api/v1/journals/"+f.journalID+"/today", nil)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	resp.Body.Close()
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/th0rn0/thornotes/internal/apperror"
 	"github.com/th0rn0/thornotes/internal/db"
+	"github.com/th0rn0/thornotes/internal/journal"
 	"github.com/th0rn0/thornotes/internal/model"
 	"github.com/th0rn0/thornotes/internal/notes"
 	sqlite_repo "github.com/th0rn0/thornotes/internal/repository/sqlite"
@@ -698,196 +699,145 @@ func TestService_SetShareToken_DbError(t *testing.T) {
 	require.Error(t, err)
 }
 
-// ─── Journal tests ─────────────────────────────────────────────────────────────
+// ─── Journal tests (journal/v1 files under _journals/) ──────────────────────
 
-func TestService_CreateJournal_Simple(t *testing.T) {
-	svc, userID := newTestStack(t)
+func TestService_CreateJournal_WritesProtectedFile(t *testing.T) {
+	st := newTestStackFull(t)
 	ctx := context.Background()
 
-	j, err := svc.CreateJournal(ctx, userID, "test-uuid", "Personal")
+	j, err := st.svc.CreateJournal(ctx, st.userID, "test-uuid", "Personal")
 	require.NoError(t, err)
-	assert.NotZero(t, j.ID)
+	assert.Equal(t, "personal", j.ID)
 	assert.Equal(t, "Personal", j.Name)
-	assert.Equal(t, userID, j.UserID)
-}
 
-func TestService_CreateJournal_EmptyName(t *testing.T) {
-	svc, userID := newTestStack(t)
-	ctx := context.Background()
+	path := filepath.Join(st.notesDir, "test-uuid", journal.DirName, "personal.md")
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err, "journal file must exist on disk under _journals")
+	assert.Contains(t, string(raw), "journal: v1")
+	assert.Contains(t, string(raw), "name: Personal")
 
-	_, err := svc.CreateJournal(ctx, userID, "test-uuid", "")
+	// Journals are not notes and not folders.
+	items, err := st.svc.ListAllNotes(ctx, st.userID)
+	require.NoError(t, err)
+	assert.Empty(t, items)
+	tree, err := st.svc.FolderTree(ctx, st.userID)
+	require.NoError(t, err)
+	assert.Empty(t, tree)
+
+	// Reconcile must not pick the file up either.
+	_, err = st.svc.Reconcile(ctx, st.user)
+	require.NoError(t, err)
+	items, err = st.svc.ListAllNotes(ctx, st.userID)
+	require.NoError(t, err)
+	assert.Empty(t, items)
+
+	// Duplicate name conflicts.
+	_, err = st.svc.CreateJournal(ctx, st.userID, "test-uuid", "Personal")
 	require.Error(t, err)
-	var appErr *apperror.AppError
-	require.ErrorAs(t, err, &appErr)
-	assert.Equal(t, 400, appErr.Code)
 }
 
-func TestService_CreateJournal_DuplicateName(t *testing.T) {
+func TestService_Journal_EmptyName(t *testing.T) {
 	svc, userID := newTestStack(t)
-	ctx := context.Background()
-
-	_, err := svc.CreateJournal(ctx, userID, "test-uuid", "Work")
-	require.NoError(t, err)
-
-	// Second create with same name should fail on journal record (folder already exists).
-	_, err = svc.CreateJournal(ctx, userID, "test-uuid", "Work")
+	_, err := svc.CreateJournal(context.Background(), userID, "test-uuid", "  ")
 	require.Error(t, err)
 }
 
-func TestService_ListJournals_Empty(t *testing.T) {
+func TestService_ListAndGetJournal(t *testing.T) {
 	svc, userID := newTestStack(t)
 	ctx := context.Background()
 
-	journals, err := svc.ListJournals(ctx, userID)
+	list, err := svc.ListJournals(ctx, userID, "test-uuid")
 	require.NoError(t, err)
-	assert.Empty(t, journals)
-}
+	assert.Empty(t, list)
 
-func TestService_ListJournals_Multiple(t *testing.T) {
-	svc, userID := newTestStack(t)
-	ctx := context.Background()
-
-	_, err := svc.CreateJournal(ctx, userID, "test-uuid", "Personal")
+	_, err = svc.CreateJournal(ctx, userID, "test-uuid", "Personal")
 	require.NoError(t, err)
 	_, err = svc.CreateJournal(ctx, userID, "test-uuid", "Work")
 	require.NoError(t, err)
 
-	journals, err := svc.ListJournals(ctx, userID)
+	list, err = svc.ListJournals(ctx, userID, "test-uuid")
 	require.NoError(t, err)
-	assert.Len(t, journals, 2)
+	require.Len(t, list, 2)
+	assert.Equal(t, "personal", list[0].ID)
+	assert.Equal(t, "work", list[1].ID)
+
+	j, err := svc.GetJournal(ctx, userID, "test-uuid", "work")
+	require.NoError(t, err)
+	assert.Equal(t, "Work", j.Name)
+	assert.Empty(t, j.Entries)
+
+	_, err = svc.GetJournal(ctx, userID, "test-uuid", "nope")
+	require.Error(t, err)
+	_, err = svc.GetJournal(ctx, userID, "test-uuid", "../escape")
+	require.Error(t, err)
+}
+
+func TestService_TodayEntry_AndSetEntry(t *testing.T) {
+	svc, userID := newTestStack(t)
+	ctx := context.Background()
+
+	_, err := svc.CreateJournal(ctx, userID, "test-uuid", "Daily")
+	require.NoError(t, err)
+
+	entry, err := svc.TodayEntry(ctx, userID, "test-uuid", "daily", time.UTC)
+	require.NoError(t, err)
+	assert.Equal(t, "daily", entry.JournalID)
+	assert.Equal(t, "Daily", entry.JournalName)
+	assert.Equal(t, time.Now().UTC().Format("2006-01-02"), entry.Date)
+	assert.Empty(t, entry.Content)
+
+	// Second call returns the same date, no duplicate section.
+	entry2, err := svc.TodayEntry(ctx, userID, "test-uuid", "daily", time.UTC)
+	require.NoError(t, err)
+	assert.Equal(t, entry.Date, entry2.Date)
+
+	// Writing an entry persists and reads back; another date comes first (newest first).
+	_, err = svc.SetJournalEntry(ctx, userID, "test-uuid", "daily", "2026-12-01", "first day")
+	require.NoError(t, err)
+	_, err = svc.SetJournalEntry(ctx, userID, "test-uuid", "daily", entry.Date, "today body")
+	require.NoError(t, err)
+
+	j, err := svc.GetJournal(ctx, userID, "test-uuid", "daily")
+	require.NoError(t, err)
+	require.Len(t, j.Entries, 2)
+	assert.Equal(t, entry.Date, j.Entries[0].Date)
+	assert.Equal(t, "today body", j.Entries[0].Content)
+	assert.Equal(t, "2026-12-01", j.Entries[1].Date)
+
+	// Bad dates are refused.
+	_, err = svc.SetJournalEntry(ctx, userID, "test-uuid", "daily", "yesterday", "x")
+	require.Error(t, err)
+	_, err = svc.SetJournalEntry(ctx, userID, "test-uuid", "nope", "2026-12-01", "x")
+	require.Error(t, err)
 }
 
 func TestService_DeleteJournal(t *testing.T) {
-	svc, userID := newTestStack(t)
+	st := newTestStackFull(t)
 	ctx := context.Background()
 
-	j, err := svc.CreateJournal(ctx, userID, "test-uuid", "Temp")
+	_, err := st.svc.CreateJournal(ctx, st.userID, "test-uuid", "Temp")
 	require.NoError(t, err)
+	require.NoError(t, st.svc.DeleteJournal(ctx, st.userID, "test-uuid", "temp"))
 
-	err = svc.DeleteJournal(ctx, userID, j.ID)
+	list, err := st.svc.ListJournals(ctx, st.userID, "test-uuid")
 	require.NoError(t, err)
+	assert.Empty(t, list)
 
-	journals, err := svc.ListJournals(ctx, userID)
-	require.NoError(t, err)
-	assert.Empty(t, journals)
-}
-
-func TestService_DeleteJournal_NotFound(t *testing.T) {
-	svc, userID := newTestStack(t)
-	ctx := context.Background()
-
-	err := svc.DeleteJournal(ctx, userID, 99999)
+	err = st.svc.DeleteJournal(ctx, st.userID, "test-uuid", "temp")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, apperror.ErrNotFound)
 }
 
-func TestService_TodayEntry_CreateAndRetrieve(t *testing.T) {
+func TestService_ReservedJournalsNameRejected(t *testing.T) {
 	svc, userID := newTestStack(t)
 	ctx := context.Background()
 
-	j, err := svc.CreateJournal(ctx, userID, "test-uuid", "Daily")
-	require.NoError(t, err)
-
-	// First call creates the entry.
-	note, err := svc.TodayEntry(ctx, userID, "test-uuid", j.ID, time.UTC)
-	require.NoError(t, err)
-	assert.NotZero(t, note.ID)
-	assert.Contains(t, note.Tags, "journal entry")
-	assert.Contains(t, note.Tags, "Daily")
-
-	// Second call returns the same note.
-	note2, err := svc.TodayEntry(ctx, userID, "test-uuid", j.ID, time.UTC)
-	require.NoError(t, err)
-	assert.Equal(t, note.ID, note2.ID)
-}
-
-func TestService_TodayEntry_NotFoundJournal(t *testing.T) {
-	svc, userID := newTestStack(t)
-	ctx := context.Background()
-
-	_, err := svc.TodayEntry(ctx, userID, "test-uuid", 99999, time.UTC)
+	_, err := svc.CreateFolder(ctx, userID, "test-uuid", nil, journal.DirName)
 	require.Error(t, err)
-	assert.ErrorIs(t, err, apperror.ErrNotFound)
-}
+	assert.Contains(t, err.Error(), "reserved")
 
-// TestService_TodayEntry_DiskPathFormat verifies that today's entry lives at
-// "{uuid}/Journals/{name}/{YYYY}/{MM - Month}/{DD - Weekday}.md" and that the
-// matching file actually exists on disk. This is the canonical guard for the
-// new on-disk layout — if anyone tweaks the formatting, this test catches it.
-func TestService_TodayEntry_DiskPathFormat(t *testing.T) {
-	stack := newTestStackFull(t)
-	ctx := context.Background()
-
-	j, err := stack.svc.CreateJournal(ctx, stack.userID, "test-uuid", "Personal")
-	require.NoError(t, err)
-
-	note, err := stack.svc.TodayEntry(ctx, stack.userID, "test-uuid", j.ID, time.UTC)
-	require.NoError(t, err)
-
-	now := time.Now().UTC()
-	expectedDayFile := fmt.Sprintf("%02d - %s", now.Day(), now.Weekday().String())
-	expectedMonthDir := fmt.Sprintf("%02d - %s", int(now.Month()), now.Month().String())
-	expectedYearDir := now.Format("2006")
-
-	expectedDiskPath := filepath.Join(
-		"test-uuid",
-		notes.JournalsRootFolderName,
-		"Personal",
-		expectedYearDir,
-		expectedMonthDir,
-		expectedDayFile+".md",
-	)
-	assert.Equal(t, expectedDiskPath, note.DiskPath)
-	assert.Equal(t, expectedDayFile, note.Slug)
-	assert.Equal(t, expectedDayFile, note.Title)
-
-	// File must exist on disk under notesDir.
-	absPath := filepath.Join(stack.notesDir, expectedDiskPath)
-	_, err = os.Stat(absPath)
-	assert.NoError(t, err, "expected journal entry file to exist at %s", absPath)
-}
-
-// TestService_CreateJournal_NestsUnderJournalsRoot verifies that creating a
-// journal places its folder under the shared "Journals" root rather than at
-// the user's notes root.
-func TestService_CreateJournal_NestsUnderJournalsRoot(t *testing.T) {
-	stack := newTestStackFull(t)
-	ctx := context.Background()
-
-	_, err := stack.svc.CreateJournal(ctx, stack.userID, "test-uuid", "Work")
-	require.NoError(t, err)
-
-	expectedDir := filepath.Join(stack.notesDir, "test-uuid", notes.JournalsRootFolderName, "Work")
-	info, err := os.Stat(expectedDir)
-	require.NoError(t, err, "expected Journals/Work directory at %s", expectedDir)
-	assert.True(t, info.IsDir())
-
-	// The old layout (top-level "{uuid}/Work" without the Journals root) must
-	// no longer be created.
-	oldDir := filepath.Join(stack.notesDir, "test-uuid", "Work")
-	_, err = os.Stat(oldDir)
-	assert.True(t, os.IsNotExist(err), "old top-level journal folder should not exist")
-}
-
-// TestService_TodayEntry_SharesJournalsRoot verifies that multiple journals
-// for the same user share a single "Journals" root folder rather than each
-// creating their own.
-func TestService_TodayEntry_SharesJournalsRoot(t *testing.T) {
-	stack := newTestStackFull(t)
-	ctx := context.Background()
-
-	_, err := stack.svc.CreateJournal(ctx, stack.userID, "test-uuid", "Personal")
-	require.NoError(t, err)
-	_, err = stack.svc.CreateJournal(ctx, stack.userID, "test-uuid", "Work")
-	require.NoError(t, err)
-
-	personalDir := filepath.Join(stack.notesDir, "test-uuid", notes.JournalsRootFolderName, "Personal")
-	workDir := filepath.Join(stack.notesDir, "test-uuid", notes.JournalsRootFolderName, "Work")
-
-	_, err = os.Stat(personalDir)
-	require.NoError(t, err)
-	_, err = os.Stat(workDir)
-	require.NoError(t, err)
+	_, err = svc.CreateNote(ctx, userID, "test-uuid", nil, journal.DirName, nil)
+	require.Error(t, err)
 }
 
 // ─── Getting Started tests ────────────────────────────────────────────────────

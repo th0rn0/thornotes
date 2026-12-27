@@ -267,6 +267,7 @@ func New(
 		journals.POST("", csrfMW, journalsH.Create)
 		journals.DELETE("/:id", csrfMW, journalsH.Delete)
 		journals.GET("/:id/today", journalsH.Today)
+		journals.PUT("/:id/entries/:date", csrfMW, journalsH.PutEntry)
 	}
 
 	// Kanban boards — files under the reserved _kanban directory. Writes are
