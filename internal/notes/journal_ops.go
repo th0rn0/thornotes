@@ -4,154 +4,192 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/rs/zerolog/log"
+
 	"github.com/th0rn0/thornotes/internal/apperror"
-	"github.com/th0rn0/thornotes/internal/model"
+	"github.com/th0rn0/thornotes/internal/journal"
 )
 
-// JournalsRootFolderName is the name of the top-level folder that contains all
-// journals for a user. Every journal becomes a subfolder of this root, so the
-// folder tree never has journals scattered next to ordinary top-level folders.
-const JournalsRootFolderName = "Journals"
-
-// CreateJournal creates a new journal record and ensures its on-disk folder
-// hierarchy exists at "Journals/{name}".
-//
-// Journal names must be valid folder names (1–255 chars, no path separators).
-func (s *Service) CreateJournal(ctx context.Context, userID int64, userUUID string, name string) (*model.Journal, error) {
-	if len(name) == 0 || len(name) > 255 {
-		return nil, apperror.BadRequest("journal name must be 1–255 characters")
-	}
-
-	root, err := s.ensureFolder(ctx, userID, userUUID, nil, JournalsRootFolderName)
-	if err != nil {
-		return nil, fmt.Errorf("ensure journals root folder: %w", err)
-	}
-
-	rootID := root.ID
-	if _, err := s.ensureFolder(ctx, userID, userUUID, &rootID, name); err != nil {
-		return nil, fmt.Errorf("ensure journal folder: %w", err)
-	}
-
-	j, err := s.journals.Create(ctx, userID, name)
-	if err != nil {
-		return nil, err
-	}
-	return j, nil
+// JournalSummary is one row of ListJournals.
+type JournalSummary struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Entries int    `json:"entries"`
 }
 
-// ListJournals returns all journals for a user.
-func (s *Service) ListJournals(ctx context.Context, userID int64) ([]*model.Journal, error) {
-	return s.journals.ListByUser(ctx, userID)
+// JournalEntry is one day's entry as the API and the MCP tools return it.
+type JournalEntry struct {
+	JournalID   string `json:"journal_id"`
+	JournalName string `json:"journal_name"`
+	Date        string `json:"date"`
+	Content     string `json:"content"`
 }
 
-// DeleteJournal removes the journal record. The underlying folder and notes
-// are preserved — the user can still access them through the normal folder tree.
-func (s *Service) DeleteJournal(ctx context.Context, userID, journalID int64) error {
-	return s.journals.Delete(ctx, userID, journalID)
+// journalPath returns the notes-root-relative path of one journal file.
+func (s *Service) journalPath(userUUID, journalID string) (string, error) {
+	if !journal.ValidJournalID(journalID) {
+		return "", apperror.BadRequest(fmt.Sprintf("invalid journal id %q (want [a-z0-9][a-z0-9-]{0,63})", journalID))
+	}
+	return userUUID + "/" + journal.DirName + "/" + journalID + ".md", nil
 }
 
-// TodayEntry returns today's journal entry (creating it if it doesn't exist).
-//
-// The entry is stored at:
-//
-//	Journals/{journalName}/{YYYY}/{MM - Month}/{DD - Weekday}.md
-//
-// e.g. "Journals/Personal/2025/01 - January/06 - Tuesday.md".
-//
-// The note is auto-tagged with "journal entry" and the journal name.
-// loc determines which calendar day counts as "today"; pass time.UTC if unknown.
-func (s *Service) TodayEntry(ctx context.Context, userID int64, userUUID string, journalID int64, loc *time.Location) (*model.Note, error) {
-	j, err := s.journals.GetByID(ctx, userID, journalID)
+// readJournal loads and parses one journal file.
+func (s *Service) readJournal(userUUID, journalID string) (*journal.Journal, string, error) {
+	rel, err := s.journalPath(userUUID, journalID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-
-	today := time.Now().In(loc)
-	year, monthFolder, dayFile := journalPathSegments(today)
-
-	root, err := s.ensureFolder(ctx, userID, userUUID, nil, JournalsRootFolderName)
+	content, err := s.fs.Read(rel)
 	if err != nil {
-		return nil, fmt.Errorf("ensure journals root folder: %w", err)
+		if errors.Is(err, apperror.ErrNotFound) {
+			return nil, "", apperror.NotFound("journal " + journalID + " not found")
+		}
+		return nil, "", err
 	}
-
-	rootID := root.ID
-	journalFolder, err := s.ensureFolder(ctx, userID, userUUID, &rootID, j.Name)
+	j, err := journal.Parse(content)
 	if err != nil {
-		return nil, fmt.Errorf("ensure journal folder: %w", err)
+		return nil, "", fmt.Errorf("journal %s: %w", journalID, err)
 	}
-
-	journalFolderID := journalFolder.ID
-	yearFolder, err := s.ensureFolder(ctx, userID, userUUID, &journalFolderID, year)
-	if err != nil {
-		return nil, fmt.Errorf("ensure journal year folder: %w", err)
+	if j.ID != journalID {
+		return nil, "", fmt.Errorf("journal %s: file declares id %q", journalID, j.ID)
 	}
-
-	yearID := yearFolder.ID
-	monthFolderRow, err := s.ensureFolder(ctx, userID, userUUID, &yearID, monthFolder)
-	if err != nil {
-		return nil, fmt.Errorf("ensure journal month folder: %w", err)
-	}
-
-	monthID := monthFolderRow.ID
-	existing, err := s.notes.GetByFolderAndSlug(ctx, userID, &monthID, dayFile)
-	if err == nil {
-		return existing, nil
-	}
-	if !errors.Is(err, apperror.ErrNotFound) {
-		return nil, err
-	}
-
-	tags := []string{"journal entry", j.Name}
-	return s.createNoteWithSlug(ctx, userID, userUUID, &monthID, dayFile, dayFile, tags)
+	return j, rel, nil
 }
 
-// journalPathSegments returns the year folder, month folder, and day file
-// names for a given timestamp. The format is:
-//
-//	year:  "2025"
-//	month: "01 - January"
-//	day:   "06 - Tuesday"
-//
-// Splitting this out keeps formatting in one place and makes the format
-// trivially testable.
-func journalPathSegments(t time.Time) (year, month, day string) {
-	year = t.Format("2006")
-	month = fmt.Sprintf("%02d - %s", int(t.Month()), t.Month().String())
-	day = fmt.Sprintf("%02d - %s", t.Day(), t.Weekday().String())
-	return year, month, day
-}
-
-// ensureFolder finds or creates a folder. It first looks up the expected disk_path;
-// if not found it creates the folder.
-func (s *Service) ensureFolder(ctx context.Context, userID int64, userUUID string, parentID *int64, name string) (*model.Folder, error) {
-	var parentPath string
-	if parentID != nil {
-		parent, err := s.folders.GetByID(ctx, userID, *parentID)
+// ListJournals returns every journal in the user's _journals directory. A file
+// that does not parse is logged and skipped rather than breaking the list.
+func (s *Service) ListJournals(ctx context.Context, userID int64, userUUID string) ([]JournalSummary, error) {
+	out := []JournalSummary{}
+	dirRel := userUUID + "/" + journal.DirName
+	dir, err := s.fs.root.Open(dirRel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return out, nil
+		}
+		return nil, fmt.Errorf("open %s: %w", dirRel, err)
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", dirRel, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".md") {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		id := strings.TrimSuffix(name, ".md")
+		j, _, err := s.readJournal(userUUID, id)
 		if err != nil {
-			return nil, err
+			log.Warn().Err(err).Str("user_id", fmt.Sprint(userID)).Str("journal", id).Msg("journal: skipping unreadable journal file")
+			continue
 		}
-		parentPath = parent.DiskPath
+		out = append(out, JournalSummary{ID: j.ID, Name: j.Name, Entries: len(j.Entries)})
 	}
-	diskPath := folderDiskPath(userUUID, parentPath, name)
+	return out, nil
+}
 
-	existing, err := s.folders.GetByDiskPath(ctx, diskPath)
-	if err == nil {
-		return existing, nil
-	}
-	if !errors.Is(err, apperror.ErrNotFound) {
-		return nil, err
-	}
+// GetJournal returns one journal with all its entries.
+func (s *Service) GetJournal(ctx context.Context, userID int64, userUUID, journalID string) (*journal.Journal, error) {
+	j, _, err := s.readJournal(userUUID, journalID)
+	return j, err
+}
 
-	folder, err := s.CreateFolder(ctx, userID, userUUID, parentID, name)
+// CreateJournal writes a new journal file (exclusive: an existing id conflicts).
+func (s *Service) CreateJournal(ctx context.Context, userID int64, userUUID, name string) (*JournalSummary, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, apperror.BadRequest("journal name is required")
+	}
+	id := journal.IDFromName(name)
+	j := &journal.Journal{ID: id, Name: name, Entries: []journal.Entry{}}
+	rel, err := s.journalPath(userUUID, id)
 	if err != nil {
-		// A concurrent creator may have inserted the folder between our
-		// lookup and create; fall back to the now-existing row.
-		if errors.Is(err, apperror.ErrConflict) {
-			return s.folders.GetByDiskPath(ctx, diskPath)
+		return nil, err
+	}
+
+	s.journalMu.Lock()
+	defer s.journalMu.Unlock()
+	if err := s.fs.WriteExclusive(rel, journal.Render(j)); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil, apperror.Conflict("journal " + id + " already exists")
 		}
 		return nil, err
 	}
-	return folder, nil
+	return &JournalSummary{ID: id, Name: name, Entries: 0}, nil
+}
+
+// DeleteJournal removes the journal file.
+func (s *Service) DeleteJournal(ctx context.Context, userID int64, userUUID, journalID string) error {
+	rel, err := s.journalPath(userUUID, journalID)
+	if err != nil {
+		return err
+	}
+	s.journalMu.Lock()
+	defer s.journalMu.Unlock()
+	if _, err := s.fs.Stat(rel); err != nil {
+		if errors.Is(err, apperror.ErrNotFound) {
+			return apperror.NotFound("journal " + journalID + " not found")
+		}
+		return err
+	}
+	return s.fs.Delete(rel)
+}
+
+// TodayEntry returns today's entry for a journal, creating the dated section
+// (empty) if it does not exist yet. loc decides which calendar day is "today".
+func (s *Service) TodayEntry(ctx context.Context, userID int64, userUUID, journalID string, loc *time.Location) (*JournalEntry, error) {
+	date := time.Now().In(loc).Format("2006-01-02")
+
+	s.journalMu.Lock()
+	defer s.journalMu.Unlock()
+
+	j, rel, err := s.readJournal(userUUID, journalID)
+	if err != nil {
+		return nil, err
+	}
+	if i := j.FindEntry(date); i >= 0 {
+		return &JournalEntry{JournalID: j.ID, JournalName: j.Name, Date: date, Content: j.Entries[i].Content}, nil
+	}
+	j.Entries = append(j.Entries, journal.Entry{Date: date, Content: ""})
+	j.SortEntries()
+	if err := s.fs.Write(rel, journal.Render(j)); err != nil {
+		return nil, err
+	}
+	return &JournalEntry{JournalID: j.ID, JournalName: j.Name, Date: date, Content: ""}, nil
+}
+
+// SetJournalEntry writes (replaces) one day's entry. date is YYYY-MM-DD.
+func (s *Service) SetJournalEntry(ctx context.Context, userID int64, userUUID, journalID, date, content string) (*JournalEntry, error) {
+	if !journal.ValidDate(date) {
+		return nil, apperror.BadRequest(fmt.Sprintf("invalid entry date %q (want YYYY-MM-DD)", date))
+	}
+
+	s.journalMu.Lock()
+	defer s.journalMu.Unlock()
+
+	j, rel, err := s.readJournal(userUUID, journalID)
+	if err != nil {
+		return nil, err
+	}
+	if i := j.FindEntry(date); i >= 0 {
+		j.Entries[i].Content = content
+	} else {
+		j.Entries = append(j.Entries, journal.Entry{Date: date, Content: content})
+		j.SortEntries()
+	}
+	if err := s.fs.Write(rel, journal.Render(j)); err != nil {
+		return nil, err
+	}
+	return &JournalEntry{JournalID: j.ID, JournalName: j.Name, Date: date, Content: content}, nil
 }

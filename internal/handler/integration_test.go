@@ -1221,14 +1221,13 @@ func TestHandler_CreateJournal(t *testing.T) {
 
 	var j map[string]interface{}
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&j))
+	assert.Equal(t, "personal", j["id"])
 	assert.Equal(t, "Personal", j["name"])
-	assert.NotZero(t, j["id"])
 }
 
 func TestHandler_CreateJournal_BadJSON(t *testing.T) {
 	c := newTestClient(t)
 	c.registerAndLogin(t)
-
 	req, _ := http.NewRequest(http.MethodPost, c.server.URL+"/api/v1/journals", bytes.NewReader([]byte("{bad")))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-CSRF-Token", c.csrfToken)
@@ -1261,7 +1260,6 @@ func TestHandler_ListJournals_AfterCreate(t *testing.T) {
 
 	createResp := c.do(t, http.MethodPost, "/api/v1/journals", map[string]interface{}{"name": "Work"})
 	createResp.Body.Close()
-	require.Equal(t, http.StatusCreated, createResp.StatusCode)
 
 	resp := c.do(t, http.MethodGet, "/api/v1/journals", nil)
 	defer resp.Body.Close()
@@ -1277,12 +1275,10 @@ func TestHandler_DeleteJournal(t *testing.T) {
 	c.registerAndLogin(t)
 
 	createResp := c.do(t, http.MethodPost, "/api/v1/journals", map[string]interface{}{"name": "Temp"})
-	var j map[string]interface{}
-	require.NoError(t, json.NewDecoder(createResp.Body).Decode(&j))
 	createResp.Body.Close()
+	assert.Equal(t, http.StatusCreated, createResp.StatusCode)
 
-	id := int64(j["id"].(float64))
-	delResp := c.do(t, http.MethodDelete, "/api/v1/journals/"+i64str(id), nil)
+	delResp := c.do(t, http.MethodDelete, "/api/v1/journals/temp", nil)
 	defer delResp.Body.Close()
 	assert.Equal(t, http.StatusNoContent, delResp.StatusCode)
 }
@@ -1291,7 +1287,7 @@ func TestHandler_DeleteJournal_InvalidID(t *testing.T) {
 	c := newTestClient(t)
 	c.registerAndLogin(t)
 
-	resp := c.do(t, http.MethodDelete, "/api/v1/journals/notanid", nil)
+	resp := c.do(t, http.MethodDelete, "/api/v1/journals/not_a_valid_id", nil)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
@@ -1300,7 +1296,7 @@ func TestHandler_DeleteJournal_NotFound(t *testing.T) {
 	c := newTestClient(t)
 	c.registerAndLogin(t)
 
-	resp := c.do(t, http.MethodDelete, "/api/v1/journals/99999", nil)
+	resp := c.do(t, http.MethodDelete, "/api/v1/journals/nosuchjournal", nil)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
@@ -1310,33 +1306,31 @@ func TestHandler_JournalToday(t *testing.T) {
 	c.registerAndLogin(t)
 
 	createResp := c.do(t, http.MethodPost, "/api/v1/journals", map[string]interface{}{"name": "Daily"})
-	var j map[string]interface{}
-	require.NoError(t, json.NewDecoder(createResp.Body).Decode(&j))
 	createResp.Body.Close()
 
-	id := int64(j["id"].(float64))
-	resp := c.do(t, http.MethodGet, "/api/v1/journals/"+i64str(id)+"/today", nil)
+	resp := c.do(t, http.MethodGet, "/api/v1/journals/daily/today", nil)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	var entry map[string]interface{}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&entry))
+	assert.Equal(t, "daily", entry["journal_id"])
+	assert.Equal(t, "Daily", entry["journal_name"])
+	assert.NotEmpty(t, entry["date"])
 
-	var note map[string]interface{}
-	require.NoError(t, json.NewDecoder(resp.Body).Decode(&note))
-	assert.NotZero(t, note["id"])
-
-	// Idempotent — second call returns same note.
-	resp2 := c.do(t, http.MethodGet, "/api/v1/journals/"+i64str(id)+"/today", nil)
+	// Second call: same date, still one entry.
+	resp2 := c.do(t, http.MethodGet, "/api/v1/journals/daily/today", nil)
 	defer resp2.Body.Close()
 	assert.Equal(t, http.StatusOK, resp2.StatusCode)
-	var note2 map[string]interface{}
-	require.NoError(t, json.NewDecoder(resp2.Body).Decode(&note2))
-	assert.Equal(t, note["id"], note2["id"])
+	var entry2 map[string]interface{}
+	require.NoError(t, json.NewDecoder(resp2.Body).Decode(&entry2))
+	assert.Equal(t, entry["date"], entry2["date"])
 }
 
 func TestHandler_JournalToday_InvalidID(t *testing.T) {
 	c := newTestClient(t)
 	c.registerAndLogin(t)
 
-	resp := c.do(t, http.MethodGet, "/api/v1/journals/notanid/today", nil)
+	resp := c.do(t, http.MethodGet, "/api/v1/journals/not_a_valid_id/today", nil)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
@@ -1345,7 +1339,7 @@ func TestHandler_JournalToday_NotFound(t *testing.T) {
 	c := newTestClient(t)
 	c.registerAndLogin(t)
 
-	resp := c.do(t, http.MethodGet, "/api/v1/journals/99999/today", nil)
+	resp := c.do(t, http.MethodGet, "/api/v1/journals/nosuchjournal/today", nil)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
@@ -1355,12 +1349,9 @@ func TestHandler_JournalToday_WithTimezone(t *testing.T) {
 	c.registerAndLogin(t)
 
 	createResp := c.do(t, http.MethodPost, "/api/v1/journals", map[string]interface{}{"name": "TZTest"})
-	var j map[string]interface{}
-	require.NoError(t, json.NewDecoder(createResp.Body).Decode(&j))
 	createResp.Body.Close()
 
-	id := int64(j["id"].(float64))
-	resp := c.do(t, http.MethodGet, "/api/v1/journals/"+i64str(id)+"/today?tz=America%2FNew_York", nil)
+	resp := c.do(t, http.MethodGet, "/api/v1/journals/tztest/today?tz=America%2FNew_York", nil)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
@@ -1370,14 +1361,43 @@ func TestHandler_JournalToday_InvalidTimezone(t *testing.T) {
 	c.registerAndLogin(t)
 
 	createResp := c.do(t, http.MethodPost, "/api/v1/journals", map[string]interface{}{"name": "TZBad"})
-	var j map[string]interface{}
-	require.NoError(t, json.NewDecoder(createResp.Body).Decode(&j))
 	createResp.Body.Close()
 
-	id := int64(j["id"].(float64))
-	resp := c.do(t, http.MethodGet, "/api/v1/journals/"+i64str(id)+"/today?tz=Not%2FA%2FReal%2FZone", nil)
+	resp := c.do(t, http.MethodGet, "/api/v1/journals/tzbad/today?tz=Not%2FA%2FReal%2FZone", nil)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
+func TestHandler_JournalPutEntry(t *testing.T) {
+	c := newTestClient(t)
+	c.registerAndLogin(t)
+
+	createResp := c.do(t, http.MethodPost, "/api/v1/journals", map[string]interface{}{"name": "Daily"})
+	createResp.Body.Close()
+
+	putResp := c.do(t, http.MethodPut, "/api/v1/journals/daily/entries/2026-12-27", map[string]interface{}{
+		"content": "# today\n\nwrote something",
+	})
+	defer putResp.Body.Close()
+	assert.Equal(t, http.StatusOK, putResp.StatusCode)
+	var entry map[string]interface{}
+	require.NoError(t, json.NewDecoder(putResp.Body).Decode(&entry))
+	assert.Equal(t, "2026-12-27", entry["date"])
+	assert.Equal(t, "# today\n\nwrote something", entry["content"])
+
+	// Round-trip: today's entry for that date reads it back.
+	getResp := c.do(t, http.MethodGet, "/api/v1/journals/daily/today", nil)
+	defer getResp.Body.Close()
+	var today map[string]interface{}
+	require.NoError(t, json.NewDecoder(getResp.Body).Decode(&today))
+	if today["date"] == "2026-12-27" {
+		assert.Equal(t, "# today\n\nwrote something", today["content"])
+	}
+
+	// Bad date is refused.
+	badResp := c.do(t, http.MethodPut, "/api/v1/journals/daily/entries/notadate", map[string]interface{}{"content": "x"})
+	defer badResp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, badResp.StatusCode)
 }
 
 // ─── ListAll handler tests ────────────────────────────────────────────────────

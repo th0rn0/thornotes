@@ -12,6 +12,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/th0rn0/thornotes/internal/apperror"
+	"github.com/th0rn0/thornotes/internal/journal"
 	"github.com/th0rn0/thornotes/internal/kanban"
 	"github.com/th0rn0/thornotes/internal/model"
 	"github.com/th0rn0/thornotes/internal/repository"
@@ -42,7 +43,6 @@ type Service struct {
 	notes        repository.NoteRepository
 	folders      repository.FolderRepository
 	search       repository.SearchRepository
-	journals     repository.JournalRepository
 	links        repository.LinkRepository
 	folderShares repository.FolderShareRepository
 	fs           *FileStore
@@ -71,6 +71,9 @@ type Service struct {
 	// whole-file rewrite, so one lock over the operation is what keeps two
 	// concurrent card moves from dropping one of them.
 	kanbanMu sync.Mutex
+
+	// journalMu does the same for journal files (read → edit → rewrite).
+	journalMu sync.Mutex
 }
 
 // SetReconcileDeleteGuard overrides the deletion circuit breaker. A ratio >= 1
@@ -88,6 +91,9 @@ func (s *Service) SetReconcileDeleteGuard(ratio float64, minDeletes int) {
 	s.reconcileMinDeleteTrips = minDeletes
 }
 
+// NewService wires the notes service. The journals repository parameter is kept
+// for call-site compatibility and is no longer read: since journal/v1 journals
+// are markdown files under _journals/, stored through the FileStore.
 func NewService(
 	notes repository.NoteRepository,
 	folders repository.FolderRepository,
@@ -97,11 +103,11 @@ func NewService(
 	folderShares repository.FolderShareRepository,
 	fs *FileStore,
 ) *Service {
+	_ = journals
 	return &Service{
 		notes:        notes,
 		folders:      folders,
 		search:       search,
-		journals:     journals,
 		links:        links,
 		folderShares: folderShares,
 		fs:           fs,
@@ -148,6 +154,9 @@ func validateEntryName(kind, name string) error {
 	if isReservedKanbanName(name) {
 		return apperror.BadRequest(kind + " must not be named " + kanban.DirName + " — that directory is reserved for kanban boards")
 	}
+	if isReservedJournalName(name) {
+		return apperror.BadRequest(kind + " must not be named " + journal.DirName + " — that directory is reserved for journals")
+	}
 	if strings.ContainsAny(name, "/\\\x00") || name == ".." {
 		return apperror.BadRequest(kind + " must not contain path separators")
 	}
@@ -162,6 +171,12 @@ func validateEntryName(kind, name string) error {
 func isReservedKanbanName(name string) bool {
 	n := strings.TrimSpace(name)
 	return strings.EqualFold(n, kanban.DirName) || strings.EqualFold(n, kanban.DirName+".md")
+}
+
+// isReservedJournalName reports whether name is the reserved journals directory.
+func isReservedJournalName(name string) bool {
+	n := strings.TrimSpace(name)
+	return strings.EqualFold(n, journal.DirName) || strings.EqualFold(n, journal.DirName+".md")
 }
 
 // HashContent returns the SHA-256 hex digest of content.
