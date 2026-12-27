@@ -327,7 +327,9 @@ columns:
 - **Cards** are rows of the table in their column's section. Fields: `id` (server-assigned `k_` + 8 hex,
   stable across moves), `title`, `lane` (the swimlane), `priority` (integer), `owner`, `tags`
   (comma-separated) and `updated` (RFC3339 UTC, set on every write). Row order inside a column is the
-  card order; `|` in a cell is written `\|`.
+  card order; `|` in a cell is written `\|`. Titles — board and card alike — are single-line: a
+  newline is refused with `board title must be a single line` / `title must be a single line`,
+  because the board title is also the `# <title>` heading line.
 - A file that breaks the schema — an undeclared column, a malformed row, a duplicate card id — fails
   to load with an error naming the line. Nothing is silently dropped.
 
