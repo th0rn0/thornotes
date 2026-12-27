@@ -286,7 +286,7 @@ Tags let you cross-reference notes across folders. A note in `work/projects/` ca
 
 If your notes use `status-*` and `project-*` tags to track work, the **Board** view renders them as a kanban-style board: columns for statuses and swimlanes for projects, on one screen.
 
-Click the **Board** button in the sidebar toolbar to open it. Click it again to return to the normal view. The toggle remembers its last state, so if you left it on it is still on next time you open Thornotes.
+Click the **Board** button in the sidebar toolbar to open it. Click it again to return to the note you had open — the board and a note share one pane, so opening a note from the sidebar or clicking a board card also closes the board rather than showing both at once. The toggle remembers its last state, so if you left it on it is still on next time you open Thornotes.
 
 **Lanes start collapsed.** On first visit every project lane is shown as a single clickable header button with the project name and card count (for example `Thornotes · 7`); click a header to expand that lane's status columns in place, and click it again to collapse it. Any number of lanes can be open at once, and the expansion state is remembered across page reloads and across leaving and returning to the Board view, so a lane you never touched stays collapsed while the ones you opened stay open.
 

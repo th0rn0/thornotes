@@ -55,6 +55,9 @@ let searchResults = null;    // null = not in search mode
 let _pendingTablePaste = null; // { from, text, rows } set while paste-convert bar is visible
 let journals = [];           // all journals for current user
 let currentFolderViewId = null; // folder ID currently shown in folder view (null = not shown)
+let boardViewActive = false;    // board view is the visible main pane
+let activePane = 'empty';       // which of #editor-pane's four panes is showing
+let paneBeforeBoard = 'empty';  // pane to restore when the board closes
 // folderShares tracks which folders have live share links. Keyed by folder ID,
 // each value is { share_token, expires_at, last_viewed_at } from the most
 // recent GET /api/v1/shares. A folder absent from the map has no share link.
@@ -545,6 +548,33 @@ async function resolveDeepLink(pathname) {
   }
 }
 
+// ── Main pane ──────────────────────────────────────────────────────────────
+// #editor-pane stacks four sibling panes (empty state, folder view, board,
+// note editor) in a column flex container, so exactly one may be visible —
+// two of them displayed halves the pane. Every visibility change goes through
+// applyMainPane; main-pane.js owns which pane and what each pane's display is.
+function applyMainPane(pane) {
+  const vis = paneVisibility(pane);
+  const setDisplay = (id, display) => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = display;
+  };
+  setDisplay('empty-state', vis.empty);
+  setDisplay('folder-view', vis.folder);
+  setDisplay('editor-container', vis.note);
+  const boardView = document.getElementById('board-view');
+  if (boardView) boardView.classList.toggle('active', vis.board);
+
+  activePane = pane;
+  boardViewActive = vis.board;
+  const btn = document.getElementById('board-toggle-btn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', vis.board ? 'true' : 'false');
+    btn.classList.toggle('active', vis.board);
+  }
+  try { localStorage.setItem('boardViewActive', vis.board ? 'true' : 'false'); } catch (e) {}
+}
+
 // ── Note ops ───────────────────────────────────────────────────────────────
 async function openNote(noteId, { historyMode = 'push', isNew = false } = {}) {
   const note = await api('GET', `/api/v1/notes/${noteId}`);
@@ -552,11 +582,11 @@ async function openNote(noteId, { historyMode = 'push', isNew = false } = {}) {
   if (isMobile()) closeSidebar();
 
   currentFolderId = null;
-  document.getElementById('empty-state').style.display = 'none';
-  document.getElementById('folder-view').style.display = 'none';
   currentFolderViewId = null;
+  // One pane at a time: opening a note also closes the board or folder view
+  // that was showing — the note replaces it rather than splitting the pane.
+  applyMainPane('note');
   const container = document.getElementById('editor-container');
-  container.style.display = 'flex';
 
   document.getElementById('note-title').value = note.title;
   document.getElementById('note-tags').value = (note.tags || []).join(', ');
@@ -939,14 +969,9 @@ function openPreviewEditInlineEditor(block, idx) {
 function showFolderView(folderId) {
   const folder = folders.find(f => f.id === folderId);
   const notes = notesByFolder[folderId] || [];
-  const folderView = document.getElementById('folder-view');
-  const emptyState = document.getElementById('empty-state');
-  const editorContainer = document.getElementById('editor-container');
 
   currentFolderViewId = folderId;
-  emptyState.style.display = 'none';
-  editorContainer.style.display = 'none';
-  folderView.style.display = 'flex';
+  applyMainPane('folder');
 
   const titleEl = document.getElementById('folder-view-title');
   titleEl.textContent = folder ? folder.name : 'Folder';
@@ -988,7 +1013,9 @@ function showFolderView(folderId) {
 
 function closeFolderView() {
   currentFolderViewId = null;
-  document.getElementById('folder-view').style.display = 'none';
+  // Leaving the folder view lands on the note that was open, else the empty
+  // state — never on a blank pane.
+  applyMainPane(resolveMainPane({ hasNote: !!currentNote }));
   // Hide folder share controls when leaving the folder view.
   syncFolderShareControls();
 }
@@ -2594,8 +2621,7 @@ async function deleteNote(noteId, title) {
   await api('DELETE', `/api/v1/notes/${noteId}`);
   if (currentNote && currentNote.id === noteId) {
     currentNote = null;
-    document.getElementById('editor-container').style.display = 'none';
-    document.getElementById('empty-state').style.display = '';
+    applyMainPane(resolveMainPane({ boardOpen: boardViewActive }));
     history.pushState(null, '', '/');
   }
   // Remove the note from local state so the tree re-renders immediately.
@@ -3956,7 +3982,6 @@ CM6.commands.table = function(ed) {
 
 // ── Board view ───────────────────────────────────────────────────────────────
 
-let boardViewActive = false;
 let boardViewLoaded = false;
 let _boardCurrentBoard = null; // cached board data for lane toggle re-renders
 
@@ -4155,30 +4180,22 @@ function toggleBoardLane(projectKey) {
 }
 
 function toggleBoardView() {
-  boardViewActive = !boardViewActive;
-  const btn = document.getElementById('board-toggle-btn');
-  const boardView = document.getElementById('board-view');
-  const editorContainer = document.getElementById('editor-container');
-  const folderView = document.getElementById('folder-view');
-  const emptyState = document.getElementById('empty-state');
-
-  localStorage.setItem('boardViewActive', boardViewActive ? 'true' : 'false');
-
   if (boardViewActive) {
-    if (btn) btn.setAttribute('aria-pressed', 'true');
-    if (btn) btn.classList.add('active');
-    if (boardView) boardView.classList.add('active');
-    if (editorContainer) editorContainer.style.display = 'none';
-    if (folderView) folderView.style.display = 'none';
-    if (emptyState) emptyState.style.display = 'none';
-    currentFolderViewId = null;
-    loadBoardView();
-  } else {
-    if (btn) btn.setAttribute('aria-pressed', 'false');
-    if (btn) btn.classList.remove('active');
-    if (boardView) boardView.classList.remove('active');
-    if (emptyState) emptyState.style.display = '';
+    // Closing the board restores the single pane that was underneath it — the
+    // open note, else the folder view, else the empty state. It never shows
+    // the empty state on top of a still-displayed note.
+    if (paneBeforeBoard === 'note' && currentNote) {
+      applyMainPane('note');
+    } else if (paneBeforeBoard === 'folder' && currentFolderViewId) {
+      applyMainPane('folder');
+    } else {
+      applyMainPane(resolveMainPane({ hasNote: !!currentNote }));
+    }
+    return;
   }
+  paneBeforeBoard = activePane === 'board' ? 'empty' : activePane;
+  applyMainPane('board');
+  loadBoardView();
 }
 
 function initBoardView() {
@@ -4189,7 +4206,8 @@ function initBoardView() {
   let saved = false;
   try { saved = localStorage.getItem('boardViewActive') === 'true'; } catch (e) {}
   if (saved) {
-    boardViewActive = false; // toggleBoardView will flip it
+    // The DOM starts on the empty-state pane; open the board if that is where
+    // the user left off.
     toggleBoardView();
   }
 
@@ -4216,8 +4234,7 @@ document.addEventListener('click', function(e) {
   e.preventDefault();
   const noteId = card.dataset.noteId;
   if (noteId) {
-    // Exit board view and open the note normally
-    if (boardViewActive) toggleBoardView();
+    // openNote switches the main pane to the note, which closes the board.
     openNote(parseInt(noteId, 10));
   }
 });
